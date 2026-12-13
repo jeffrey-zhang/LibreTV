@@ -459,13 +459,23 @@ python3 tools/refresh-bl.py     # 重新生成 public/bl-catalog.json
 
 ## 同步上游
 
-本仓库已配置 `upstream` remote 指向上游：
+本仓库是 **`upstream/main` + 一个增强提交** 的纯 ahead 结构（`git rev-list --count HEAD..upstream/main` 为 0），因此有两种同步方式。
+
+### 方式一：GitHub 网页「Sync fork」（最简单）
+
+在仓库主页点 **Sync fork → Update branch** 即可。适用于上游没有大改、预期不会冲突的情况。
+
+### 方式二：脚本（推荐，可控且能提示冲突热点）
 
 ```bash
-git remote -v                     # upstream -> https://github.com/LibreSpark/LibreTV.git
-git fetch upstream
-git merge upstream/main
+bash scripts/sync-upstream.sh --dry-run   # 先看上游有多少新提交，不改动
+bash scripts/sync-upstream.sh             # 拉取并合并，冲突时给出指引
+bash scripts/sync-upstream.sh --push      # 合并成功后自动推送到 origin
 ```
+
+脚本会：检查工作区是否干净 → 自动补 `upstream` remote → 拉取并列出上游新提交 → 合并 → 冲突时打印热点文件清单与解决步骤 → 提醒重新构建与回归。
+
+> 手动等价命令：`git fetch upstream && git merge upstream/main`（`upstream` remote 已配置为 `https://github.com/LibreSpark/LibreTV.git`）。
 
 合并时的冲突热点（都是小改动，逐条确认即可）：
 
