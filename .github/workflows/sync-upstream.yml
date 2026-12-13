@@ -1,0 +1,77 @@
+name: Sync from upstream
+
+# 自动把上游 LibreSpark/LibreTV 的新提交同步到本 fork。
+#
+# 原理：调用 GitHub 官方的 merge-upstream API（与仓库主页「Sync fork」按钮同一个接口），
+# 因此行为与手动点按钮完全一致——能快进就快进，能合并就合并，有冲突则失败且不产生半成品。
+#
+# 触发方式：
+#   - 每天 UTC 03:00（北京时间 11:00）自动检查一次
+#   - 也可在 Actions 页面手动 Run workflow
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 避免两次同步并发
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge upstream/main into this fork
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          out=$(gh api --method POST "repos/${{ github.repository }}/merge-upstream" -f branch=main 2>&1)
+          rc=$?
+          echo "$out"
+
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "## ⚠️ 上游同步失败"
+              echo ""
+              echo "通常是上游改动了本仓库定制过的文件，产生了冲突。"
+              echo "请在本地执行以下命令手动合并："
+              echo ""
+              echo '```bash'
+              echo "bash scripts/sync-upstream.sh"
+              echo '```'
+              echo ""
+              echo "接口返回："
+              echo '```json'
+              echo "$out"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::上游同步失败（可能有冲突），需要手动处理。"
+            exit 1
+          fi
+
+          merge_type=$(printf '%s' "$out" | python3 -c "import sys,json;print(json.load(sys.stdin).get('merge_type',''))" 2>/dev/null || true)
+          message=$(printf '%s' "$out" | python3 -c "import sys,json;print(json.load(sys.stdin).get('message',''))" 2>/dev/null || true)
+
+          {
+            echo "## ✅ 上游同步完成"
+            echo ""
+            echo "- merge_type: \`${merge_type:-unknown}\`"
+            echo "- message: ${message:-（无）}"
+            echo ""
+            if [ "$merge_type" = "none" ]; then
+              echo "已是最新，无新提交。"
+            else
+              echo "**代码已更新，请重新构建并部署**："
+              echo ""
+              echo '```bash'
+              echo "npm ci && npm run build"
+              echo "# 或：docker compose up -d --build"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
