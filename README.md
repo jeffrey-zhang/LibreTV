@@ -477,6 +477,35 @@ bash scripts/sync-upstream.sh --push      # 合并成功后自动推送到 origi
 
 > 手动等价命令：`git fetch upstream && git merge upstream/main`（`upstream` remote 已配置为 `https://github.com/LibreSpark/LibreTV.git`）。
 
+### 自动同步（GitHub Actions）
+
+仓库内置 `.github/workflows/sync-upstream.yml`：每天 UTC 03:00（北京时间 11:00）自动调用 GitHub 官方 `merge-upstream` API 检查并合并上游，也可在 Actions 页面手动触发。
+
+- 与网页「Sync fork」按钮是**同一个接口**，行为一致：能快进就快进、能合并就合并；
+- 有冲突时 workflow 会失败（**不会**留下半成品合并），并在运行摘要里提示用 `scripts/sync-upstream.sh` 手动处理；
+- 同步只更新**仓库代码**，不会动本机正在运行的服务。
+
+## 本地数据与上游同步的关系
+
+自动同步只操作 git 仓库，**不会覆盖本机配置与数据**。二者完全分离：
+
+| 数据 | 位置 | 会被同步影响吗 |
+| --- | --- | --- |
+| 点播源 / 密码 / 缓存参数（`.env`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
+| 精选直播列表（`live-curated.m3u`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
+| 分片缓存（`.cache/segments`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
+| TVBox 配置（`public/tvbox.json`） | 仓库里是**模板**（示例 IP），本机是实际 IP | ⚠️ 同步不会改它（上游没有此文件）；但**重新部署时**要保留本地版本 |
+| 发现页 / 榜单目录 / 增强脚本 | 仓库（本分支新增，上游没有） | ❌ 不会冲突 |
+
+> 上游只会在**双方都改过**的同一文件上产生冲突。本分支新增的 `discover.html`、`tvbox.json`、`bl-catalog.json`、`ltv-extra.js` 上游都没有，因此永不冲突；真正可能冲突的只有我们定制过的上游文件（见下方热点清单）。
+
+**同步后重新部署**（保留本地配置，不会用模板覆盖你的 `.env` 和 `tvbox.json`）：
+
+```bash
+bash scripts/deploy-local.sh          # 构建 + 部署 + 重启，自动保留本地配置
+bash scripts/deploy-local.sh --no-build   # 用现有构建产物
+```
+
 合并时的冲突热点（都是小改动，逐条确认即可）：
 
 - `src/components/header.tsx` 的两处「点播」入口；
