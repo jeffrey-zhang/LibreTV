@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseM3u8Playlist } from './m3u8-parse';
-import { isProxiedUri, rewriteM3u8, stripAdGroups, stripLeadAdGroup } from './m3u8';
+import {
+  isProxiedUri,
+  rewriteM3u8,
+  shouldProxyVodUrl,
+  stripAdGroups,
+  stripLeadAdGroup,
+  toServerProxyUrl,
+  unwrapServerProxyUrl,
+} from './m3u8';
 
 const BASE = 'https://cdn.example.com/live/index.m3u8';
 
@@ -307,5 +315,30 @@ describe('parseM3u8Playlist · 片头广告剔除', () => {
 
     const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8', 0, undefined, { stripLeadAd: false });
     expect(parsed.segments).toHaveLength(2);
+  });
+});
+
+describe('点播代理入口包装 / 拆解', () => {
+  it('只包装 http(s) 且路径以 .m3u8 结尾的点播地址', () => {
+    expect(shouldProxyVodUrl('https://cdn.example.com/vod/index.m3u8?token=abc')).toBe(true);
+    expect(shouldProxyVodUrl('http://cdn.example.com/INDEX.M3U8')).toBe(true);
+    expect(shouldProxyVodUrl('https://cdn.example.com/movie.mp4')).toBe(false);
+    expect(shouldProxyVodUrl('https://cdn.example.com/api/play?id=1')).toBe(false);
+    expect(shouldProxyVodUrl('/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fa.m3u8')).toBe(false);
+    expect(shouldProxyVodUrl('not a url')).toBe(false);
+  });
+
+  it('包装后是同源查询串形式，且能无损拆回原始地址（代理失败回退直连）', () => {
+    const raw = 'https://cdn.example.com/vod/index.m3u8?token=a%2Fb&x=1';
+    const proxied = toServerProxyUrl(raw);
+    expect(proxied).toBe('/api/proxy?url=' + encodeURIComponent(raw));
+    expect(unwrapServerProxyUrl(proxied)).toBe(raw);
+  });
+
+  it('兼容旧路径形式，非代理地址返回 null', () => {
+    const raw = 'https://cdn.example.com/vod/index.m3u8';
+    expect(unwrapServerProxyUrl('/api/proxy/' + encodeURIComponent(raw))).toBe(raw);
+    expect(unwrapServerProxyUrl(raw)).toBeNull();
+    expect(unwrapServerProxyUrl('/api/live/stream?url=' + encodeURIComponent(raw))).toBeNull();
   });
 });

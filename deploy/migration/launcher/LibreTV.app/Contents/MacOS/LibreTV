@@ -1,0 +1,21 @@
+#!/bin/bash
+# LibreTV 启动器：确保后台服务在运行，然后用默认浏览器打开「发现」聚合页
+# 后台服务由 ~/Library/LaunchAgents/com.libretv.server.plist 管理（登录自启）
+
+URL="http://localhost:8080/discover.html"
+PLIST="$HOME/Library/LaunchAgents/com.libretv.server.plist"
+
+# 1) 服务没响应就通过 launchd 拉起来（正常情况下登录时已自动启动）
+if ! curl -s -o /dev/null --max-time 2 "http://localhost:8080/api/status"; then
+  launchctl kickstart "gui/$(id -u)/com.libretv.server" 2>/dev/null \
+    || launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null \
+    || true
+  for _ in $(seq 1 40); do
+    sleep 0.5
+    curl -s -o /dev/null --max-time 1 "http://localhost:8080/api/status" && break
+  done
+fi
+
+# 2) 打开浏览器（测试时可用 LTV_NO_OPEN=1 跳过）
+[ "${LTV_NO_OPEN:-0}" = "1" ] && exit 0
+open "$URL"

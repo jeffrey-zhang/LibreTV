@@ -41,6 +41,22 @@ import {
   db,
 } from '@/lib/db';
 import { cn, formatTime } from '@/lib/utils';
+import { shouldProxyVodUrl, toServerProxyUrl } from '@/lib/m3u8';
+
+/**
+ * 本机定制：浏览器点播默认走本站 /api/proxy，让分片命中服务端缓存、播放列表触发 6 路预取。
+ *
+ * 注意 Next.js 只会把 NEXT_PUBLIC_ 前缀的环境变量内联进浏览器包，所以开关用这个前缀。
+ * 未配置时默认开启；回滚：设置 NEXT_PUBLIC_SERVER_MEDIA_PROXY=0 后重新构建部署。
+ * 同源 /api/proxy 会自动带 httpOnly cookie，DISABLE_AUTH=1 时守卫也直接放行，无需额外 token。
+ */
+const SERVER_MEDIA_PROXY_ENABLED = process.env.NEXT_PUBLIC_SERVER_MEDIA_PROXY !== '0';
+
+/** 只包装点播 http(s) m3u8；直播（/live + /api/live/stream）与 mp4 直链保持原样 */
+function mediaUrlForPlayer(raw: string): string {
+  if (!SERVER_MEDIA_PROXY_ENABLED || !shouldProxyVodUrl(raw)) return raw;
+  return toServerProxyUrl(raw);
+}
 
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
@@ -129,6 +145,10 @@ function WatchContent() {
     }
     return directUrl;
   }, [episodes, indexParam, directUrl]);
+
+  // 传给播放器的地址：点播 m3u8 包成本站代理，分片与 key 由 rewriteM3u8 改写为同源 /api/proxy?url=…。
+  // currentUrl 始终是采集站原始地址，历史记录 / 下载 / 换源测速 / 进度同步继续用它，不受代理影响。
+  const playerUrl = useMemo(() => mediaUrlForPlayer(currentUrl), [currentUrl]);
 
   const currentIndex = useMemo(() => {
     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
@@ -291,6 +311,16 @@ function WatchContent() {
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-14 flex items-center gap-1.5 sm:gap-3">
           <BackButton />
           <HomeButton />
+          {/* 本机定制：回到聚合发现页。它是 public/ 下的静态页面，必须用原生 a（Link 会走客户端路由导致 404） */}
+          <a
+            id="ltvx-discover-link"
+            href="/discover.html"
+            className="p-2 rounded-md text-muted hover:text-content hover:bg-hover transition-colors"
+            aria-label="回到发现页"
+            title="回到发现页"
+          >
+            <Icon name="search" className="w-5 h-5" />
+          </a>
           <div className="min-w-0">
             <h1 className="text-sm font-medium text-content truncate">{videoTitle}</h1>
             <p className="text-xs text-faint">
@@ -331,7 +361,7 @@ function WatchContent() {
             <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
               {currentUrl ? (
                 <PlayerShell
-                  url={currentUrl}
+                  url={playerUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
                   autoplayNext={store.autoplayNext}
@@ -344,7 +374,7 @@ function WatchContent() {
                   onPlayerApi={(api) => { playerApiRef.current = api; }}
                   onRecordSegment={handleRecordSegment}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
-                  nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
+                  nextUrl={currentIndex + 1 < episodes.length ? mediaUrlForPlayer(episodes[currentIndex + 1]) : undefined}
                   nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
                   getRestorePosition={getRestorePosition}
                   onTimeUpdate={handleProgress}

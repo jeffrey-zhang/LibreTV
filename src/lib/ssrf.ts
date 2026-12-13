@@ -164,8 +164,10 @@ const ssrfStorage = new AsyncLocalStorage<SSRFProtectionContext>();
  *    只要解析结果包含任何私网/保留 IP，立即抛出 ERR_SSRF_BLOCKED 中断连接，杜绝 DNS Rebinding TOCTOU 绕过；
  * 4. 禁用连接保活：使用完毕即释放连接，不留复用窗口。
  */
-export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent {
-  const { allowPrivate = false } = options;
+export function createSSRFAgent(
+  options: { allowPrivate?: boolean; keepAlive?: boolean } = {}
+): Agent {
+  const { allowPrivate = false, keepAlive = false } = options;
 
   function safeLookup(
     hostname: string,
@@ -231,6 +233,17 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
     return baseConnector(opts, cb);
   }
 
+  if (keepAlive) {
+    // 复用池：同一 origin 的连接在空闲 4 秒内（或按服务端的 Keep-Alive 提示，最长 60 秒）可被后续请求复用。
+    // 每条新连接仍走上面的 ssrfConnect / safeLookup 校验。
+    return new Agent({
+      connect: ssrfConnect,
+      pipelining: 1,
+      connections: 32,
+      keepAliveTimeout: 4_000,
+      keepAliveMaxTimeout: 60_000,
+    });
+  }
   return new Agent({
     connect: ssrfConnect,
     pipelining: 0,
@@ -239,6 +252,37 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
   });
 }
 
+/**
+ * 连接复用池（本机定制：提升视频分片经站点代理时的下载速度）。
+ *
+ * 背景：此前每次上游请求都新建一个 Agent 并在响应后关闭，也就是每个分片都要重新做
+ * DNS 解析 + TCP + TLS 握手；实测这一步约 0.8 秒，分片越小，它占每个分片下载时间的比例越高。
+ *
+ * 现在「严格」与「放行内网」两种口径各自保留一个长连接池，安全性不变：
+ * 1. 每一条新建的连接仍然经过 ssrfConnect / safeLookup 的连接层校验，DNS Rebinding 防护照旧；
+ * 2. 连接只在同一个 origin、同一种口径内复用。已建立的连接对端就是校验通过的那个地址，
+ *    复用它不会重新解析域名，也不会连到新的地址；
+ * 3. 两种口径的连接池互相隔离，放行内网时建立的连接不可能被严格模式借用。
+ */
+const pooledAgents = new Map<string, Dispatcher>();
+/** 走复用池的 dispatcher：请求结束后不关闭（未登记的独立 Agent 仍在响应后关闭） */
+const pooledDispatchers = new WeakSet<Dispatcher>();
+
+export function isPooledDispatcher(dispatcher: Dispatcher): boolean {
+  return pooledDispatchers.has(dispatcher);
+}
+
+/** 取得（或创建）指定口径的连接复用池 */
+function getPooledSSRFAgent(allowPrivate: boolean): Dispatcher {
+  const key = allowPrivate ? 'allowPrivate' : 'strict';
+  let agent: Dispatcher | undefined = pooledAgents.get(key);
+  if (!agent) {
+    agent = createSSRFAgent({ allowPrivate, keepAlive: true });
+    pooledAgents.set(key, agent);
+    pooledDispatchers.add(agent);
+  }
+  return agent;
+}
 /**
  * 读取部署者显式配置的出网代理地址；未配置返回 null。
  *
@@ -305,10 +349,17 @@ export function createUpstreamDispatcher(
       targetHost = '';
     }
     if (!targetHost || !isNoProxyHost(targetHost)) {
-      return new ProxyAgent({ uri: proxyUrl });
+      // 代理连接同样按代理地址复用；ProxyAgent 自带连接池
+      let proxyAgent = pooledAgents.get(`proxy:${proxyUrl}`);
+      if (!proxyAgent) {
+        proxyAgent = new ProxyAgent({ uri: proxyUrl, keepAliveTimeout: 4_000, keepAliveMaxTimeout: 60_000 });
+        pooledAgents.set(`proxy:${proxyUrl}`, proxyAgent);
+        pooledDispatchers.add(proxyAgent);
+      }
+      return proxyAgent;
     }
   }
-  return createSSRFAgent({ allowPrivate: options.allowPrivate });
+  return getPooledSSRFAgent(!!options.allowPrivate);
 }
 
 const GLOBAL_FETCH_WRAPPED = Symbol.for('libretv.ssrf.fetch.wrapped');
@@ -357,11 +408,13 @@ export function installFetchSSRFProtection(): void {
         ...(init as object),
         dispatcher: agent,
       });
-      // 收到响应后优雅计划关闭 Agent，避免连接池跨请求保留
-      agent.close().catch(() => {});
+      // 走复用池的 Agent 不关闭（连接留给后续请求）；独立的 Agent 在响应后关闭。
+      // 注意：必须在收到响应头之后再判断，流式响应的正文仍会继续使用这条连接。
+      if (!isPooledDispatcher(agent)) agent.close().catch(() => {});
       return res as unknown as Response;
     } catch (err) {
-      agent.destroy().catch(() => {});
+      // 复用池里可能还有其它在途请求，不能因为一次失败就整体销毁
+      if (!isPooledDispatcher(agent)) agent.destroy().catch(() => {});
       throw err;
     }
   };

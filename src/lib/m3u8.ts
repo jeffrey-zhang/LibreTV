@@ -17,6 +17,35 @@ export function isProxiedUri(uri: string): boolean {
 }
 
 /**
+ * 点播地址是否需要包装成本站代理：仅 http(s) 且路径以 .m3u8 结尾。
+ * 直播走 /live 页与 /api/live/stream，mp4/webm 等直链走原生 video，二者都不在此列。
+ */
+export function shouldProxyVodUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return /\.m3u8$/i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** 点播 m3u8 → 本站代理地址。代理会把播放列表里的分片/key 全部改写成同源地址，从而命中服务端缓存。 */
+export function toServerProxyUrl(url: string): string {
+  return PROXY_BASE + encodeURIComponent(url);
+}
+
+/** 从本站点播代理地址还原原始媒体地址；非代理地址返回 null。代理自身失败时用它可以回退直连。 */
+export function unwrapServerProxyUrl(uri: string): string | null {
+  if (uri.startsWith(PROXY_BASE)) {
+    try { return decodeURIComponent(uri.slice(PROXY_BASE.length)); } catch { return null; }
+  }
+  if (uri.startsWith('/api/proxy/')) {
+    try { return decodeURIComponent(uri.slice('/api/proxy/'.length)); } catch { return null; }
+  }
+  return null;
+}
+
+/**
  * 文档基址：把本站根相对地址锚成绝对地址时使用。
  * 代理形态的地址形如 `/api/proxy?url=…`（见 PROXY_BASE），而
  * `new URL(相对串, 相对基址)` 必然抛错、只能原样返回，于是同一个分片在

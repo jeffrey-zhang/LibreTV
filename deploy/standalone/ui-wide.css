@@ -1,0 +1,29 @@
+/* ===================================================================
+   LibreTV 宽屏自适应补丁（本机定制，由 tools/apply-ui-patch.sh 注入）
+   1) 主内容区 / 顶栏去掉 1280、1152 的最大宽度限制，宽屏下铺满窗口
+   2) 桌面端直播 / 点播播放器按可用高度自适应，不再只是中间一小块
+   3) 播放页顶栏（返回、标题、右侧功能按钮）铺满窗口，按钮贴两边
+   升级 LibreTV 后需要重新执行 tools/apply-ui-patch.sh
+   =================================================================== */
+main.max-w-7xl,
+main.max-w-6xl,
+header > .max-w-6xl,
+header > .max-w-7xl {
+  max-width: none !important;
+}
+
+/* 桌面端（>=1024px）：播放器宽度铺满主栏、高度跟随视口，视频由播放器内部等比适配。
+   移动端保持 16:9，避免竖屏下被拉成窄高条 */
+@media (min-width: 1024px) {
+  main.max-w-7xl .aspect-video {
+    aspect-ratio: auto !important;
+    height: clamp(320px, calc(100vh - 210px), 84vh) !important;
+    max-height: none !important;
+  }
+  /* 播放页：播放器高度按窗口减去「顶栏 + 边距 + 底部操作栏」计算，
+     让底部操作栏紧贴窗口底部，下面不再留出空白
+     （直播页下方还有频道信息和节目单，保持原来的高度） */
+  main.max-w-7xl > .grid[class*="1fr_300px"] .aspect-video {
+    height: clamp(320px, calc(100vh - 127px), 100vh) !important;
+  }
+}

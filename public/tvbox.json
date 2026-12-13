@@ -1,0 +1,36 @@
+{
+  "sites": [
+    {
+      "key": "ltv_aggregate",
+      "name": "LibreTV 聚合",
+      "type": 1,
+      "api": "http://192.168.1.100:8080/api/tvbox/cms",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    }
+  ],
+  "lives": [
+    {
+      "name": "精选直播",
+      "type": 0,
+      "url": "http://192.168.1.100:8080/live-curated.m3u"
+    },
+    {
+      "name": "精选直播(主机名)",
+      "type": 0,
+      "url": "http://your-mac.local:8080/live-curated.m3u"
+    }
+  ],
+  "parses": [],
+  "flags": [
+    "youku",
+    "qq",
+    "iqiyi",
+    "qiyi",
+    "letv",
+    "mgtv",
+    "imgo",
+    "bilibili"
+  ]
+}

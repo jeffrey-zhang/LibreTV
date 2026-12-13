@@ -26,6 +26,11 @@ COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
 
+# 服务端分片缓存目录（默认 .cache/segments）的父目录：
+# /app 属主是 root，而进程以非 root 用户 nextjs 运行，不预先建目录并授权会 EACCES，
+# 表现为缓存静默失效（每次回源）。挂卷时该目录被卷覆盖，卷本身需保持可写。
+RUN mkdir -p /app/.cache && chown -R nextjs:nodejs /app/.cache
+
 USER nextjs
 
 EXPOSE 8080

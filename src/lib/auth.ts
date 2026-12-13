@@ -16,8 +16,16 @@ export function getPassword(): string {
   return process.env.PASSWORD || '';
 }
 
+/**
+ * 本机定制：DISABLE_AUTH=1 时关闭登录验证（打开即用），供个人设备或可信局域网使用。
+ * 开启后所有接口守卫直接放行；对公网提供服务时请勿开启。
+ */
+export function isAuthDisabled(): boolean {
+  return process.env.DISABLE_AUTH === '1';
+}
+
 export function isPasswordConfigured(): boolean {
-  return getPassword().length > 0;
+  return isAuthDisabled() || getPassword().length > 0;
 }
 
 function getSecret(): string {
@@ -63,6 +71,7 @@ export function checkPassword(input: string): boolean {
 
 /** 从请求 Cookie 中解析会话 */
 export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
+  if (isAuthDisabled()) return true;
   if (!cookieHeader) return false;
   const cookies = cookieHeader.split(';');
   for (const c of cookies) {

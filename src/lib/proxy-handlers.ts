@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { checkLiveUrlAllowed, isValidProxyUrl } from '@/lib/ssrf';
 import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
+import { getCachedSegment, isCacheableSegment, joinSegmentFetch, putCachedSegment } from '@/lib/segment-cache';
+import { getWarmPromise, noteSegmentPlayed, warmFromPlaylist } from '@/lib/segment-warmer';
 import { rewriteM3u8, LIVE_STREAM_BASE } from '@/lib/m3u8';
 
 /**
@@ -87,14 +89,42 @@ export function decodePathTarget(encodedUrl: string): string {
  * - m3u8 文本重写为代理地址，分片/key/map 全部经本站转发，规避上游 CORS。
  */
 export async function handleProxyRequest(req: Request, targetUrl: string): Promise<Response> {
+  // 电视端的 TVBox 没有登录 cookie：允许用 t 参数带上口令（聚合源下发的地址里自带）
   const guarded = guardRequest(req);
-  if (guarded && !looksLikeImageUrl(targetUrl)) return guarded;
+  if (guarded && !looksLikeImageUrl(targetUrl) && !hasProxyToken(req)) return guarded;
 
   if (!isValidProxyUrl(targetUrl)) {
     return new NextResponse('无效的 URL', { status: 400 });
   }
   // 不再前置 isBlockedByDNS：fetchWithSafeRedirects 会对首跳和每一跳都做
   // checkUpstreamAllowed，重复一次 dns.lookup 没有收益。被拒绝时在下方映射回 403。
+
+  // 服务端分片缓存：浏览器、电视浏览器、走本站中转的 TVBox 共用同一份缓存。
+  // 带 Range 的请求（拖动进度条）不参与，避免缓存半截内容。
+  // 播放器请求某一片 → 告诉预取器播放位置，预取窗口跟着走。
+  // 返回 true 表示这一片是当前播放头（续播时可能是 seg20 而非 seg0），由播放器即时回源。
+  const isPlayheadSegment = noteSegmentPlayed(targetUrl);
+
+  if (!req.headers.get('range') && isCacheableSegment(targetUrl)) {
+    const hit = await getCachedSegment(targetUrl);
+    if (hit) return segmentResponse(hit, 'HIT', targetUrl);
+    // 预取器正在下这一片：稍等它一会儿，别自己再下一遍（同一片下两遍会互相抢带宽）。
+    // 但最多只等 2.5 秒——hls.js 10 秒收不到数据就会取消重试，等太久反而变成
+    // 「等超时 → 取消 → 再等」的死循环。等不到就自己回源，边下边发。
+    // 当前播放头片例外：它正卡着首帧，等 warm 只会把「采集站抖一下」放大成
+    // 「先等 2.5s 再回源」，跳过等待立即拉；续播的首片同样受此保护。
+    const pendingWarm = isPlayheadSegment ? undefined : getWarmPromise(targetUrl);
+    if (pendingWarm) {
+      await Promise.race([pendingWarm, new Promise((r) => setTimeout(r, 2500))]);
+      const afterWarm = await getCachedSegment(targetUrl);
+      if (afterWarm) return segmentResponse(afterWarm, 'HIT', targetUrl);
+    }
+    // 未命中：边下发边攒，攒够了再写缓存。
+    // 不能等整个分片下载完再回给播放器——慢源上单个分片要好几秒，
+    // hls.js 10 秒收不到数据就会取消重试，表现为卡住。
+    const streamed = await streamAndCacheSegment(targetUrl);
+    if (streamed) return streamed;
+  }
 
   const headers: Record<string, string> = { 'User-Agent': UA, Accept: '*/*' };
   try {
@@ -146,6 +176,8 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
   // m3u8 文本：重写为代理地址（以重定向后的最终 URL 为 base 解析相对地址）
   if (isM3u8) {
     const text = await response.text();
+    // 播放列表一到，服务端就开始按 6 路并发预取后面的分片（加速器）
+    warmFromPlaylist(text, finalUrl);
     return new NextResponse(rewriteM3u8(text, finalUrl), {
       status: response.status,
       headers: {
@@ -176,6 +208,132 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
   });
 }
 
+
+/** 代理请求里的口令参数是否有效（TVBox 等无 cookie 的客户端用） */
+function hasProxyToken(req: Request): boolean {
+  try {
+    const token = new URL(req.url).searchParams.get('t');
+    if (!token) return false;
+    const expected = process.env.TVBOX_TOKEN || process.env.PASSWORD || '';
+    return expected.length > 0 && token === expected;
+  } catch {
+    return false;
+  }
+}
+
+/** 单个分片最多攒这么多用于写缓存，超过就不再攒（防止整段视频占满内存） */
+const MAX_TEE_BYTES = 32 * 1024 * 1024;
+
+/** 等 leader 写完的最长时间：超过就自己回源，避免 hls.js 的首字节超时 */
+const SINGLEFLIGHT_WAIT_MS = 2500;
+
+/**
+ * 回源并「边下发边攒」：客户端立刻开始收数据，收完顺手写进服务端缓存。
+ * 失败（上游不可达）返回 null，交给后面的通用流程兜底。
+ *
+ * 并发去重走 joinSegmentFetch：只让一个请求真正回源，后到的请求等它写盘后重查缓存。
+ * 这里刻意不共享响应流——ReadableStream 只能有一个 reader，共享会导致第二个请求
+ * 直接拿到 "stream is locked"，属于难查的故障，宁可等不到时各自回源。
+ */
+async function streamAndCacheSegment(url: string): Promise<Response | null> {
+  const slot = joinSegmentFetch(url);
+  if (!slot.leader) {
+    // 已有同一分片在回源：等它攒完写盘（最多 2.5s，别让 hls.js 首字节超时），再查一次缓存。
+    await Promise.race([slot.done, new Promise<void>((r) => setTimeout(r, SINGLEFLIGHT_WAIT_MS))]);
+    const hit = await getCachedSegment(url);
+    return hit ? segmentResponse(hit, 'HIT', url) : null;
+  }
+
+  let response: Response;
+  try {
+    const result = await fetchWithSafeRedirects(url, {
+      headers: { 'User-Agent': UA, Accept: '*/*' },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    response = result.res;
+  } catch {
+    slot.finish();
+    return null;
+  }
+  if (!response.ok || !response.body) {
+    slot.finish();
+    return null;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          if (total > 0 && total <= MAX_TEE_BYTES) {
+            // 写盘完成后才唤醒等待者：它们重查缓存即可命中，不再各自回源
+            void putCachedSegment(url, Buffer.concat(chunks.map((c) => Buffer.from(c))))
+              .then(slot.finish, slot.finish);
+          } else {
+            slot.finish();
+          }
+          return;
+        }
+        if (value) {
+          // 收到第一块有效数据 = 响应体在正常消费，立刻撤掉 15s 悬挂兜底。
+          // 慢源单片可能 >15s，若让兜底定时器提前 finish()，follower 会误判未命中而重复回源。
+          if (value.byteLength > 0) slot.cancelGuard();
+          if (total <= MAX_TEE_BYTES) {
+            chunks.push(value);
+            total += value.byteLength;
+          }
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        slot.finish();
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      // 客户端断开（拖动、切集）：停止读上游，已经攒到的部分不再写缓存。
+      // 同时唤醒等待者，别让它们白等（它们会走各自的回源）。
+      void reader.cancel(reason).catch(() => {});
+      slot.finish();
+    },
+  });
+
+  return new NextResponse(body, {
+    status: 200,
+    headers: {
+      'Content-Type': segmentContentType(url),
+      'Cache-Control': 'public, max-age=3600',
+      'Access-Control-Allow-Origin': '*',
+      'X-Cache': 'MISS',
+    },
+  });
+}
+
+/** 分片的 Content-Type：按扩展名给，缓存里没有保存原始响应头 */
+function segmentContentType(url: string): string {
+  const path = url.toLowerCase().split(/[?#]/, 1)[0];
+  if (path.endsWith('.key')) return 'application/octet-stream';
+  if (path.endsWith('.m4s') || path.endsWith('.mp4') || path.endsWith('.m4v') || path.endsWith('.m4a')) return 'video/mp4';
+  if (path.endsWith('.aac')) return 'audio/aac';
+  return 'video/mp2t';
+}
+
+/** 用缓存内容合成响应；X-Cache 便于排查到底命中没有 */
+function segmentResponse(data: Buffer, state: 'HIT' | 'MISS', url: string): NextResponse {
+  return new NextResponse(new Uint8Array(data), {
+    status: 200,
+    headers: {
+      'Content-Type': segmentContentType(url),
+      'Content-Length': String(data.byteLength),
+      'Cache-Control': 'public, max-age=3600',
+      'Access-Control-Allow-Origin': '*',
+      'X-Cache': state,
+    },
+  });
+}
 /**
  * 直播流专用长连接代理（不复用 /api/proxy）：
  *

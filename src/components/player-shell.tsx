@@ -5,6 +5,7 @@ import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 
 import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
+import { toServerProxyUrl, unwrapServerProxyUrl } from '@/lib/m3u8';
 import { createHlsLoader } from '@/lib/hls-loader';
 import {
   getVideoPrefetcher,
@@ -177,6 +178,9 @@ export function PlayerShell({
   const playbackStartedRef = useRef(false);
   // 起播阶段的 video 元素级错误允许自愈重试一次（重建 hls/MSE）
   const videoErrorRetryUsedRef = useRef(false);
+  // 直连 ↔ 代理的链路切换额度：每集只用一次，且跨 setupHls 重建保持。
+  // 否则回退后 video:error 重建又拿到 true，直连失败会切回已知失败的代理，多绕一圈。
+  const routeFallbackUsedRef = useRef(false);
   // 进度恢复每集只执行一次（MANIFEST_PARSED 可能因代理回退再次触发）
   const restoredRef = useRef(false);
   // 同集内重建播放链路（广告过滤开关）时用当前播放头覆盖 DB/URL 里的旧进度，
@@ -232,7 +236,8 @@ export function PlayerShell({
       abrEwmaDefaultEstimate: 500_000,
       appendErrorMaxRetry: 5,
       // 组合 loader：广告过滤（blockAd 随设置）+ 片段缓存命中（cacheEnabled）
-      loader: createHlsLoader(Hls, { blockAd: p.adFilter }) as unknown as HlsConfig['loader'],
+      // episodeKey：提供后，播放器自己下载的分片也会写入本地缓存，并和预取器共用「在途下载」
+      loader: createHlsLoader(Hls, { blockAd: p.adFilter, episodeKey: p.episodeKey }) as unknown as HlsConfig['loader'],
     };
   };
 
@@ -410,11 +415,14 @@ export function PlayerShell({
 
   /**
    * 初始化/切换播放链路。HLS 走 hls.js；mp4/webm 直链走原生 video。
-   * allowProxyFallback：直连致命网络错误（CORS/防盗链/分片被拒）时，
-   * 自动改走同源 cookie 鉴权的 /api/proxy 重试一次。
+   * allowRouteFallback：允许在「直连 ↔ 本站代理」之间降级一次：
+   * - 直连遇到致命网络错误（CORS/防盗链/分片被拒）→ 改走同源 cookie 鉴权的 /api/proxy；
+   * - 首播本身就走代理（watch 页默认）→ 代理自身失败时拆出原始地址回退直连。
+   * 两条路径每集共用一次额度（routeFallbackUsedRef），跨 setupHls 重建仍然有效，用尽后不再切，
+   * 避免互相弹回；换集时重置。
    * 注意：不销毁 ArtPlayer，只重建播放链路，从而保留网页全屏等播放器状态。
    */
-  const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowProxyFallback: boolean) => {
+  const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowRouteFallback: boolean) => {
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
     hlsRef.current?.destroy();
@@ -466,16 +474,30 @@ export function PlayerShell({
         case 'ignore':
           break;
         case 'retry': {
-          // 前两次重试保留直连；达到退避阈值或清单级错误时升级为代理形式
-          // （同源 cookie 鉴权，规避 CORS/防盗链/分片被拒）
+          // 只在退避到阈值或清单级错误时换链路，避免一次抖动就切来切去。
+          // 额度按集记录而非按本次 setupHls：video:error 重建后 currentMediaUrlRef 指向新链路，
+          // 若重新发放额度，直连再失败会切回已知失败的代理，白白多绕一次。
           if (
-            allowProxyFallback &&
-            !mediaUrl.startsWith('/api/proxy') &&
+            allowRouteFallback &&
+            !routeFallbackUsedRef.current &&
             (decision.attempt >= 2 || data.details === 'manifestLoadError')
           ) {
-            showHint('直连失败，改用代理重试...');
-            setupHls(video, `/api/proxy?url=${encodeURIComponent(mediaUrl)}`, false);
-            return;
+            // 首播走代理的场景：代理自身失败（401 / 上游不可达 / 重写后分片被拒）必须还能回退直连，
+            // 否则"代理失败 = 无法播放"就是死路。拆出的原始地址一定是采集站 m3u8。
+            const original = unwrapServerProxyUrl(mediaUrl);
+            if (original) {
+              routeFallbackUsedRef.current = true;
+              showHint('代理加载失败，改用直连重试...');
+              setupHls(video, original, false);
+              return;
+            }
+            // 原有降级链：直连失败 → 同源代理（cookie 自动携带，规避 CORS/防盗链）
+            if (!mediaUrl.startsWith('/api/proxy')) {
+              routeFallbackUsedRef.current = true;
+              showHint('直连失败，改用代理重试...');
+              setupHls(video, toServerProxyUrl(mediaUrl), false);
+              return;
+            }
           }
           showHint(`${decision.reason}（第 ${decision.attempt} 次）...`);
           recovery.schedule(decision.delayMs, () => hls.startLoad());
@@ -513,6 +535,7 @@ export function PlayerShell({
     mediaHealthyRef.current = true;
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
+    routeFallbackUsedRef.current = false;
     restoredRef.current = false;
     lastPrefetchEnsureRef.current = 0;
     // 跳过片段按集重置：上一集已处理过不意味新一集也处理过
@@ -546,6 +569,7 @@ export function PlayerShell({
     mediaHealthyRef.current = true;
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
+    routeFallbackUsedRef.current = false;
     restoredRef.current = false;
     recoveryRef.current = new PlaybackRecovery();
     endedRef.current = false;

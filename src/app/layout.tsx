@@ -40,6 +40,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               "(function(){try{var t=localStorage.getItem('libretv-theme')||'dark';var d=t==='dark'||(t==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);}catch(e){}})()",
           }}
         />
+        {/* 本机定制：加载增强脚本（观看历史同步最新集数、首页片源推荐等），源文件是 public/ltv-extra.js */}
+        <script src="/ltv-extra.js" defer />
       </head>
       <body>
         <Providers>{children}</Providers>

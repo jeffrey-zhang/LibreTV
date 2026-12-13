@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { computeWindow, indexAtTime, VideoPrefetcher } from './video-prefetcher';
+import {
+  computeWindow,
+  getInflightSegment,
+  indexAtTime,
+  requestUrgentSegment,
+  trackInflightSegment,
+  VideoPrefetcher,
+} from './video-prefetcher';
 import { buildSegmentCacheKey, clearVideoCache } from './video-cache';
 import { parseM3u8Playlist } from './m3u8-parse';
 import { rewriteM3u8 } from './m3u8';
@@ -77,7 +84,9 @@ describe('VideoPrefetcher.ensure 幂等', () => {
     const segUrls: string[] = [];
     const hold = deferred();
     let firstM3u8 = true;
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : (input as Request).url;
       if (url.includes('.m3u8')) {
         m3u8Fetches();
@@ -88,9 +97,19 @@ describe('VideoPrefetcher.ensure 幂等', () => {
         return new Response(PLAYLIST, { status: 200 });
       }
       segUrls.push(url);
-      if (opts.holdSegments) await hold.promise;
+      if (opts.holdSegments) {
+        // 挂起到 release；期间如果请求被中止（插队时会中止最近开始的下载），按真实 fetch 的行为拒绝
+        await new Promise<void>((resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = (): void => reject(new DOMException('aborted', 'AbortError'));
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener('abort', onAbort, { once: true });
+          hold.promise.then(resolve, reject);
+        });
+      }
       return new Response(new ArrayBuffer(1024), { status: 200 });
-    }));
+    })
+    );
     return { m3u8Fetches, segUrls, release: () => hold.resolve() };
   }
 
@@ -126,8 +145,8 @@ describe('VideoPrefetcher.ensure 幂等', () => {
     expect(m3u8Fetches).toHaveBeenCalledTimes(2);
 
     await vi.waitFor(() => expect(pf.getStats().state).toBe('running'));
-    // 新窗口自 600 - 30（回看）= 570s 起，即第 114 片
-    expect(segUrls[0]).toBe(segUrl(114));
+    // 新窗口从播放位置 600s 起向前，即第 120 片（回看的分片排在后面）
+    expect(segUrls[0]).toBe(segUrl(120));
 
     pf.stop();
     release();
@@ -173,6 +192,57 @@ describe('VideoPrefetcher.ensure 幂等', () => {
     release();
   });
 
+
+  it('遇到别人正在下载的分片时等它的结果，不重复下载', async () => {
+    // 最小化的 Cache Storage：只支持本用例需要的 match / put
+    const entries = new Map<string, Response>();
+    vi.stubGlobal('caches', {
+      open: vi.fn(async () => ({
+        match: vi.fn(async (key: string | Request) => entries.get(typeof key === 'string' ? key : key.url)),
+        put: vi.fn(async (key: string | Request, value: Response) => { entries.set(typeof key === 'string' ? key : key.url, value); }),
+      })),
+      delete: vi.fn(async () => { entries.clear(); }),
+    });
+    const { segUrls, release } = makePrefetcher();
+    const pf = new VideoPrefetcher();
+    // 模拟播放器正在下载第 1 片
+    let resolve: (data: ArrayBuffer) => void = () => {};
+    trackInflightSegment(
+      buildSegmentCacheKey(segUrl(1)),
+      new Promise<ArrayBuffer>((r) => {
+        resolve = r;
+      })
+    );
+
+    ensureAt(pf, 0);
+    await vi.waitFor(() => expect(segUrls).toContain(segUrl(2)));
+    expect(segUrls).not.toContain(segUrl(1));
+
+    resolve(new ArrayBuffer(1024));
+    // 等待方拿到结果后本轮运行正常结束；第 1 片自始至终没有被预取器自己请求过
+    await vi.waitFor(() => expect(pf.getStats().state).toBe('done'));
+    expect(segUrls).not.toContain(segUrl(1));
+
+    pf.stop();
+    release();
+  });
+  it('播放器请求插队时，预取器立即优先下载该分片（并中止最近开始的一个下载腾出连接）', async () => {
+    const { segUrls, release } = makePrefetcher({ holdSegments: true });
+    const pf = new VideoPrefetcher();
+    ensureAt(pf, 0);
+    await vi.waitFor(() => expect(segUrls.length).toBeGreaterThanOrEqual(2));
+    // 其余在途请求都挂着，此时已发起的请求数就是正在跑的并发数
+    const running = segUrls.length;
+    expect(requestUrgentSegment('https://cdn.example.com/not-in-queue.ts')).toBe(false);
+    // 第 30 片还在队列里没有开始：请求插队
+    expect(requestUrgentSegment(segUrl(30))).toBe(true);
+    await vi.waitFor(() => expect(segUrls).toContain(segUrl(30)));
+    // 插队后紧接着发起的新请求就是第 30 片：被中止的那个工作线程空出来后接手了它
+    expect(segUrls[running]).toBe(segUrl(30));
+
+    pf.stop();
+    release();
+  });
   it('已缓存分片直接跳过网络，不再重复拉流', async () => {
     const entries = new Map<string, Response>();
     const keyOf = (input: string | Request) => (typeof input === 'string' ? input : input.url);
@@ -204,6 +274,34 @@ describe('VideoPrefetcher.ensure 幂等', () => {
   });
 });
 
+
+describe('在途分片登记（预取器与播放器共用）', () => {
+  it('登记后可被查询，下载完成后自动移除', async () => {
+    let resolve: (data: ArrayBuffer) => void = () => {};
+    const pending = trackInflightSegment(
+      'https://cdn.example.com/a.ts',
+      new Promise<ArrayBuffer>((r) => {
+        resolve = r;
+      })
+    );
+    expect(getInflightSegment('https://cdn.example.com/a.ts')).toBe(pending);
+    resolve(new ArrayBuffer(8));
+    await pending;
+    await Promise.resolve();
+    expect(getInflightSegment('https://cdn.example.com/a.ts')).toBeUndefined();
+  });
+
+  it('下载失败同样移除登记', async () => {
+    const pending = trackInflightSegment(
+      'https://cdn.example.com/b.ts',
+      Promise.reject(new Error('boom'))
+    );
+    pending.catch(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getInflightSegment('https://cdn.example.com/b.ts')).toBeUndefined();
+  });
+});
 describe('缓存 key 归一（代理形态根相对地址）', () => {
   const APP = 'https://app.example.com';
   const UPSTREAM = 'https://cdn.example.com/live/index.m3u8';

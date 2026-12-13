@@ -1,152 +1,366 @@
-# LibreTV
+# LibreTV · 自托管增强版
 
-LibreTV Next.js 迁移版：免费在线视频聚合搜索与观看平台。基于 Next.js 15（App Router）+ TypeScript + Tailwind CSS，播放内核为 ArtPlayer + hls.js，支持亮暗双主题。
+基于 [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) **v2.24.3** 的增强分支，面向**家庭自托管 / 局域网多设备**场景。不改产品定位，只在其上补三件事：**服务端分片缓存 + 并发预取**（二次播放更快）、**TVBox 苹果 CMS 聚合接口**（一条配置聚合多个采集站）、**聚合发现页**（按分类跨源浏览）。技术栈与上游一致：Next.js（App Router）+ TypeScript + Tailwind CSS，播放内核 ArtPlayer + hls.js。
 
-> 🏠 **官网**：[LibreTV 官网](https://libretv.is-an.org/)
+> **许可证**：AGPL-3.0-or-later（见 [`LICENSE`](./LICENSE)），与上游一致；再分发或提供网络服务时须同样以 AGPL-3.0 开源并注明修改。
 >
-> 🌐 **演示站**：[tv.bagiinlink.eu.org](https://tv.bagiinlink.eu.org)（访问密码：`libretv`）
->
-> 📖 **完整文档**：[文档首页](https://libretv.is-an.org/wiki/) · [架构](https://libretv.is-an.org/wiki/Architecture.html) · [部署](https://libretv.is-an.org/wiki/Deployment.html) · [配置](https://libretv.is-an.org/wiki/Configuration.html) · [数据源](https://libretv.is-an.org/wiki/Data-Sources.html) · [直播 / IPTV](https://libretv.is-an.org/wiki/Live-IPTV.html) · [首页推荐](https://libretv.is-an.org/wiki/Recommendations.html) · [播放器](https://libretv.is-an.org/wiki/Player.html) · [代理与安全](https://libretv.is-an.org/wiki/Proxy-Security.html) · [FAQ](https://libretv.is-an.org/wiki/FAQ.html)
->
+> 上游 v2.24.3 的 README 原文见 [`README.upstream.md`](./README.upstream.md)，可用于对照本仓库新增了哪些内容。
 
-<p align="center">
- <a href="https://trendshift.io/repositories/26551?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-26551" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/26551" alt="LibreSpark%2FLibreTV | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/26551?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-26551" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/26551/weekly?language=JavaScript" alt="LibreSpark%2FLibreTV | Trendshift" width="250" height="55"/></a>
-</p>
+---
 
-## 核心特性
+## 与上游的功能差异
 
-- **聚合搜索**：多采集站服务端并行搜索
-- **跨源同名聚合**：同名影片合并为一张卡片，展开即可比较和选择各来源
-- **HLS 播放**：ArtPlayer + hls.js，广告分片过滤、跳过片段（片头/中段/片尾标记与自动跳过）、自动连播、倍速、快捷键、移动端长按 3 倍速
-- **直播 / IPTV**：M3U 订阅解析，`/live` 页面按分组浏览、搜索频道并站内播放（HLS + HTTP-FLV），支持 XMLTV 节目单（EPG）与频道收藏；直播流经专用长连接代理（`/api/live/stream`）转发
-- **进度同步**：播放进度与观看历史存于本机 IndexedDB，精确到秒的续播
-- **换源测速**：跨源搜索同名资源并测速排序，一键切换保留集数位置
-- **源测试与订阅**：一键探活点播源与直播源（支持批量测活）；搜索时自动记录各源健康度，连续失败的源按阶梯时长自动停用（30 分钟 → 24 小时 → 长期），可一键恢复；订阅远程源列表（一份 LibreTV-SourceList JSON 可同时下发点播源与直播源，也可直接填 TVBOX 配置地址，自动导入其中可直接使用的接口），可导出分享
-- **首页推荐**：豆瓣（电影/剧集分类浏览）、Bangumi 新番放送表或影视榜单（豆瓣周榜 + 百度热播，经 60s API），设置中切换；均服务端直连 + 缓存，Bangumi/榜单免 key 免配置（`60S_API_BASE` 可指向自部署 60s 实例）
-- **PWA**：可安装到桌面 / 主屏幕，亮暗双主题无首屏闪烁
 
-## 部署
+| 能力 | 上游 v2.24.3 | 本版本 |
+| --- | --- | --- |
+| 聚合搜索 / 跨源同名合并 / HLS 播放 / 进度同步 / 换源测速 / 源订阅 / 直播 IPTV / 首页推荐 / PWA | ✅ 已有 | ✅ 保留（未改动逻辑） |
+| 服务端分片磁盘缓存（多设备共用） | ❌ 无（只有浏览器本地缓存） | ✅ 新增，命中响应带 `X-Cache: HIT` |
+| 服务端并发预取（6 路） | ❌ 无 | ✅ 新增，播放列表一到即开始预取 |
+| TVBox 苹果 CMS **聚合**接口（一条配置 = 多站） | ❌ 无（只有「导入 TVBOX 配置」） | ✅ 新增 `/api/tvbox/cms`，35 个分类 |
+| 聚合发现页（按分类跨源浏览） | ❌ 无 | ✅ 新增 `/discover.html` |
+| 浏览器点播默认经本站代理播放 | ❌ 直连采集站 | ✅ 默认包装为 `/api/proxy`（可关） |
+| 客户端缓存并发数可调 | 固定默认 3 路、上限 4 路（不可配） | ✅ 2~6 路可选，默认 6 |
+| 宽屏 / 大屏适配 | 主内容区有最大宽度限制 | ✅ 铺满窗口，播放器按视口高度自适应 |
+| 免密访问开关 | ❌ 无 | ✅ `DISABLE_AUTH=1`（仅限可信环境） |
+| 直播源探活与精选列表 | ❌ 无 | ✅ `tools/refresh-live.py` 探活生成 `public/live-curated.m3u`（列表不随仓库分发） |
+
+---
+
+## 定位与适用场景
+
+本分支面向 **家庭自托管 / 局域网多设备** 场景，典型用法是：
+
+- 一台常开的机器（NAS、迷你主机、旧笔记本、Mac）跑本站，手机、平板、电视浏览器、电视盒子在局域网内访问；
+- 同一部剧会被**多台设备、多次**打开——服务端缓存让第二台设备几乎不再等采集站；
+- 电视端用 **TVBox 类客户端**，希望只加**一条**配置就能搜到全部采集站，而不是一个个切换；
+- 想在电视上「按分类逛」而不是只知道片名才能搜。
+
+不适合的场景：公网多租户大流量站点（本分支的缓存与预取状态在**进程内存**中，未做多实例共享，也没有 CDN 级缓存层）。
+
+---
+
+## 相对上游的主要优化
+
+### 1. 服务端分片缓存 + 6 路并发预取（上游没有）
+
+**解决的问题**：上游的缓存只在浏览器 IndexedDB 里，**只服务那一个浏览器**。电视上的 TVBox 直连采集站，完全享受不到；换一台设备看同一集，所有分片重新回源。而多数采集站对**单连接限速约 200~250 KB/s**，串行下载时起播与拖动都很慢。
+
+**怎么做的**：
+
+- **磁盘缓存**（`src/lib/segment-cache.ts`）：URL 经 SHA256 命名落盘，`mtime` 做 LRU、旁路 `.meta` 记录写入时刻做 TTL（默认 72 小时，与 mtime 分离，命中刷新 LRU 不会顺带续期 TTL），写入用「临时文件 + rename」保证原子性；只缓存媒体分片（`.ts/.m4s/.m4v/.m4a/.mp4/.aac/.key`），**不缓存播放列表**（直播列表每次都要最新）。
+- **并发预取**（`src/lib/segment-warmer.ts`）：播放列表一到达，服务端就按 **6 路并发**把后面的分片先下到本地缓存，默认向后预取 100 片；播放器拖动进度条时，通过它请求的那一片把播放位置回传给服务端，预取窗口跟着移动；空闲 10 分钟自动停；同时最多 4 个会话。
+- **singleflight 防惊群**（`src/lib/proxy-handlers.ts`）：同一分片的并发请求只回源一次，其余等待者等到写盘完成再重查缓存——两台设备同时看同一集时差别最明显；边下发边攒（上限 32MB），客户端断开即停止写入，不存半截内容；带 `Range` 的请求直接回源、不入缓存。
+- **连接复用**（`src/lib/ssrf.ts`）：新增 `createSSRFAgent`，按 strict / allowPrivate / proxy 三种口径隔离连接池并开启 keep-alive。上游每取一个分片都要重新 DNS + TCP + TLS 握手，改为复用后省掉这部分固定开销；**逐跳 SSRF 校验不变**（连接前黑名单 + 连接时 DNS 结果校验，防 DNS Rebinding）。
+- **浏览器侧 cache-first**（`src/lib/hls-loader.ts`）：hls.js loader 命中本地缓存时直接合成响应，并用预取阶段记录的**真实耗时**（`costMs`）合成 hls.js 的 loader stats——若报 0ms，ABR 会误判为无限带宽而错误拉高码率。
+- **客户端预取增强**（`src/lib/video-prefetcher.ts`）：在途分片去重（同一片不重复下载）；播放器缺片时把该片「插队」并中止一个在途任务腾出连接（否则 6 路并发会占满同域连接上限，播放器请求排队，hls.js 10 秒收不到首字节就取消重试，表现为长时间卡住）；卡顿时让出带宽。
+- **默认走代理**（`src/app/watch/page.tsx`）：浏览器点播 m3u8 默认包装成本站 `/api/proxy`，分片才会命中服务端缓存、播放列表才会触发 6 路预取。设置 `NEXT_PUBLIC_SERVER_MEDIA_PROXY=0` 可整体回滚为直连。
+- **可观测**：`/api/status` 增加 `serverCache`（文件数、占用字节、上限、TTL、目录）与 `serverWarm`（并发数、会话数、进度）字段；响应头 `X-Cache: HIT/MISS` 表示是否命中。
+
+**实测效果**（同一网络、同一集）：
+
+| 指标 | 结果 |
+| --- | --- |
+| 同一分片首次回源 | ~3 s |
+| 同一分片命中缓存 | ~5 ms（`X-Cache: HIT`） |
+| 单连接限速 200~250 KB/s 的源，6 路并发聚合带宽 | ~1.5 MB/s |
+
+> 缓存只能省掉「重复回源」，省不掉首次下载；片源速度随时段波动很大，数字会有起伏。
+
+**相关配置**：`SERVER_CACHE`、`SERVER_CACHE_DIR`、`SERVER_CACHE_MAX_BYTES`、`SERVER_CACHE_TTL_MS`、`SERVER_PREFETCH`、`SERVER_PREFETCH_CONCURRENCY`、`SERVER_PREFETCH_AHEAD`、`NEXT_PUBLIC_SERVER_MEDIA_PROXY`；客户端并发数在「设置 → 偏好设置 → 播放与过滤 → 缓存下载并发」调整（2~6 路，默认 6）。
+
+### 2. TVBox 苹果 CMS 聚合接口（上游没有）
+
+**解决的问题**：TVBox 只认单个苹果 CMS 接口，上游的 TVBOX 配置导入是「一个采集站一条」，电视上只能挑其中一个用。而发现页是「同时查多个站再合并」——两者体验割裂。
+
+**怎么做的**（`src/app/api/tvbox/cms/route.ts` + `src/lib/aggregate.ts`）：
+
+- 一个接口内部查所有点播源，**同名影片合并成一条**（复用上游 `cms-parser` 的标题归一化），播放时把各站线路并列成多条线路，在 TVBox 里就是「切换线路」；
+- 兼容苹果 CMS v10 的真实请求形态：`?ac=list&pg=&t=`（分类列表）、`?wd=`（聚合搜索）、`?ac=detail&ids=`（详情）、`?ac=class`（纯分类）。**详情只按 `ids` 判定**——TVBox（OkHttp）的搜索请求是 `?wd=xxx&ac=detail`，带 `ac=detail` 却不带 `ids`，若按 `ac` 判定会把搜索请求送进详情分支，结果是电视端「什么都搜不到」；
+- **35 个分类**：5 个大类（电影 / 电视剧 / 综艺 / 动漫 / 纪录片）+ 30 个细分（如「电影·动作片」「电视剧·韩国剧」「综艺·大陆综艺」「动漫·国产动漫」），名称带层级前缀以便在 TVBox 扁平分类栏里看出归属。各站分类 ID 完全不统一（同一个「电影」有的站是 1、有的站是 2、有的是 7），所以按**中文分类名**去匹配各站自己的 `class` 列表，规则含 include / exclude / preferred（优先取有内容的叶子分类，避开空壳父分类）；
+- **播放地址走本站中转**（`src/app/api/tvbox/play/route.ts`）：下发的播放地址不是采集站的 m3u8，而是本站中转——取回原始列表后把分片地址改写成本站 `/api/proxy`，于是 TVBox 的分片也命中服务端缓存、并触发 6 路预取。这一步也是「TVBox 能享受到缓存」的关键；
+- **地址按电视实际访问的 Host 生成**（优先 `x-forwarded-host`，其次 `host`），所以在 `localhost`、局域网 IP、`xxx.local` 下都能直接用，不会下发一个电视打不开的 `http://localhost:8080`；
+- **口令鉴权**（`src/lib/tvbox-auth.ts`）：电视上没有登录流程、拿不到 cookie，因此允许用 `?t=` 参数带口令（取 `TVBOX_TOKEN`，未设置时退回 `PASSWORD`）。
+
+**配置方式**（`public/tvbox.json` 的第一条，其余各家单独的源作为备用保留）：
+
+```json
+{
+  "sites": [
+    {
+      "key": "ltv_aggregate",
+      "name": "LibreTV 聚合",
+      "type": 1,
+      "api": "http://<本机IP>:8080/api/tvbox/cms",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1
+    }
+  ]
+}
+```
+
+设置了口令时写成 `http://<本机IP>:8080/api/tvbox/cms?t=<口令>`。仓库里的 `public/tvbox.json` 是**模板**，地址为示例值（`192.168.1.100` 与 `your-mac.local`），部署时请改成你自己的局域网 IP / 主机名；也可以直接把 `/api/status` 返回的 `tvboxApi` 字段（已按请求 Host 生成）贴进配置。
+
+**实测**：一条配置聚合 7 个采集站，同名影片合并、可切换线路，分类栏 35 项。
+
+### 3. 聚合发现页 `/discover.html`（上游没有）
+
+**解决的问题**：上游只有「先知道片名再搜」。想「按分类逛一逛」时没有入口，电视/大屏上尤其别扭。
+
+**怎么做的**（`public/discover.html`，独立静态页，不依赖前端构建）：
+
+- 14 个页签（含「全部」）：美剧、国产剧、韩剧、日剧、港台剧、泰剧、电影、科幻、综艺、动漫、纪录片、短剧、耽美；
+- 分类不是硬编码的站内 ID，而是按**分类中文名**映射到各站自己的分类，子分类（欧美剧 / 动作片）优先于空壳父分类；
+- 支持按**更新时间**筛选（今日更新 / 近 7 天等）、按**片源**筛选，跨源结果合并后按更新时间排序；
+- 「全部」不指定分类，直接取各源最新更新流；
+- 同名影片合并显示（名字只差空格、标点、年份后缀或版本标记时合并成一张卡片，卡上标「N 个源」）；
+- 「耽美」是预生成的静态目录（`public/bl-catalog.json`，由 `tools/refresh-bl.py` 生成），按年份筛选；
+- 顶栏与播放页都有入口：`src/components/header.tsx` 新增「点播」链接，播放页顶栏新增「回到发现页」（用原生 `<a>`，因为它是 `public/` 下的静态页面，Next 的 `<Link>` 会走客户端路由导致 404）。
+
+配套的增强脚本 `public/ltv-extra.js`（由 `src/app/layout.tsx` 注入）另外提供：观看历史自动向点播源核对最新集数并标「更新 N 集」、播放页右上角「观看历史」面板、首页「片源推荐」区块（可切回上游原有的豆瓣 / 热榜）。
+
+### 4. 其他改动
+
+| 改动 | 文件 | 说明 |
+| --- | --- | --- |
+| 宽屏 / 大屏适配 | `src/app/globals.css` | 主内容区与顶栏去掉最大宽度限制，播放器按视口高度自适应，播放页底部操作栏贴近窗口底部 |
+| 免密开关 | `src/lib/auth.ts` | `DISABLE_AUTH=1` 时所有接口守卫直接放行，打开即用（**仅限个人设备 / 可信局域网**） |
+| 浏览器点播走本站代理 | `src/app/watch/page.tsx`、`src/lib/m3u8.ts` | 新增 `shouldProxyVodUrl` / `toServerProxyUrl` / `unwrapServerProxyUrl` 三个纯函数；只包装点播 http(s) m3u8，直播与 mp4 直链保持原样；`currentUrl` 始终是采集站原始地址，历史 / 下载 / 测速 / 进度同步不受影响 |
+| 直连 ↔ 代理链路切换 | `src/components/player-shell.tsx` | 代理链路失败可回退直连（每集一次额度、跨播放器重建保持，防死循环） |
+| 缓存并发可调 | `src/lib/video-cache.ts`、`src/components/source-manager.tsx` | 默认 6 路、范围 2~6；设置面板显示已缓存分片数、占用空间、集数，支持一键清空 |
+| 状态接口增强 | `src/app/api/status/route.ts` | 新增 `serverCache`、`serverWarm`、`tvboxApi` 字段 |
+| 精选直播源 | `public/live-curated.m3u`、`tools/refresh-live.py` | 从多个公开播放列表收集频道，逐个探活到**分片一级**，再用本站直播流代理复核确实能播，同频道保留最快线路；央视 / 卫视最容易整批失效，故接入更多备用列表 |
+| 榜单 / 分类目录 | `public/bl-catalog.json`、`tools/refresh-bl.py` | 生成发现页的静态目录数据 |
+| 预置点播源按速度排序 | `deploy/libretv.env.example` | 默认预置 7 个采集站，按实测搜索响应速度从快到慢排列；调整顺序后，浏览器里按旧编号保存的观看历史、播放进度与源健康度会自动对齐（对齐表在 `public/ltv-extra.js` 的 `BASELINE_MAP`） |
+| 发现页状态保持 | `public/discover.html` | 「回到发现页」会恢复离开前选中的分类、时间范围、片源与已加载页数（同一标签页内有效） |
+| 首页「片源推荐」 | `public/ltv-extra.js` | 首页推荐区可切换「聚合」（跨源合并）/ 单个片源 / 回退到上游原有的豆瓣、热榜三态 |
+| standalone 部署补丁 | `deploy/standalone/*` | 用上游预构建包（standalone）部署时，源码改动不会包含在内，用这些脚本给编译产物打补丁：免密、宽屏、导航入口、增强脚本 |
+| 本机部署辅助 | `deploy/libretv.env.example`、`deploy/migration/*` | 运行配置示例（预置 7 个源 + 精选直播 + 缓存开关）；`deploy/migration/` 是把一台 Mac 上已配好的实例整体迁移到另一台 Mac 的安装脚本与启动器，属个人用途，不保证跨平台通用 |
+
+---
+
+## 完整改动清单
+
+规模：相对上游 `v2.24.3`（`f1e98e9`）共 **51 个文件、约 8280 行新增**。可用 `git diff --stat f1e98e9..HEAD` 复核。
+
+### 新增文件
+
+| 文件 | 说明 |
+| --- | --- |
+| `src/lib/segment-cache.ts` | 服务端分片磁盘缓存（SHA256 命名、mtime-LRU、TTL、原子写、singleflight） |
+| `src/lib/segment-warmer.ts` | 服务端 6 路并发预取器 |
+| `src/lib/aggregate.ts` | TVBox 聚合逻辑（跨源搜索合并、分类按站映射、35 分类） |
+| `src/app/api/tvbox/cms/route.ts` | TVBox 苹果 CMS 兼容聚合接口 |
+| `src/app/api/tvbox/play/route.ts` | TVBox 播放入口中转（分片改写到本站代理） |
+| `src/lib/tvbox-auth.ts` | TVBox 口令鉴权（无 cookie 场景） |
+| `public/discover.html` | 聚合发现页（独立静态页，按分类浏览多源内容） |
+| `public/ltv-extra.js` | 发现页 / 观看历史 / 首页片源推荐等增强脚本 |
+| `public/tvbox.json` | TVBox 配置模板（第一条即聚合接口） |
+| `public/bl-catalog.json` | 榜单 / 分类目录数据 |
+| `public/live-curated.m3u` | 精选直播源（**不随仓库分发**，由 `tools/refresh-live.py` 探活生成） |
+| `tools/refresh-live.py` | 直播源批量探活工具 |
+| `tools/refresh-bl.py` | 榜单目录刷新工具 |
+
+### 修改的上游文件
+
+| 文件 | 改动 | 行数 |
+| --- | --- | --- |
+| `src/lib/proxy-handlers.ts` | 代理层接入服务端分片缓存（命中直返、未命中边下发边攒、singleflight）、m3u8 触发预取、TVBox 口令放行 | +162 |
+| `src/lib/hls-loader.ts` | cache-first loader，命中本地缓存直接合成响应（用真实 costMs 合成 stats 防 ABR 误判） | +190 |
+| `src/lib/video-prefetcher.ts` | 在途分片去重、缺片插队并中止一个在途任务、卡顿让出带宽 | +147 |
+| `src/lib/ssrf.ts` | 新增 `createSSRFAgent` 连接池（strict / allowPrivate / proxy 三池隔离），保留逐跳 SSRF 校验 | +67 |
+| `src/components/player-shell.tsx` | 直连 ↔ 代理链路切换 | +46 |
+| `src/app/watch/page.tsx` | 点播 m3u8 默认包装为本站代理；「回到发现页」入口 | +34 |
+| `src/lib/m3u8.ts` | 新增 `shouldProxyVodUrl` / `toServerProxyUrl` / `unwrapServerProxyUrl` | +29 |
+| `src/app/globals.css` | 宽屏自适应 | +26 |
+| `src/components/source-manager.tsx` | 缓存下载并发设置 | +25 |
+| `src/lib/video-cache.ts` | 缓存并发数可配（默认 6、上限 6） | +22 |
+| `src/app/api/status/route.ts` | `serverCache` / `serverWarm` / `tvboxApi` 字段 | +18 |
+| `src/components/header.tsx` | 顶栏与手机菜单新增「点播」入口（指向 `/discover.html`） | +15 |
+| `src/lib/auth.ts` | `DISABLE_AUTH=1` 免密开关 | +11 |
+| `src/app/layout.tsx` | `<head>` 加载 `/ltv-extra.js` | +2 |
+
+### 新增 / 修改的测试
+
+| 文件 | 说明 |
+| --- | --- |
+| `src/lib/segment-cache.test.ts` | 新增：缓存读写、TTL、LRU 淘汰 |
+| `src/lib/segment-warmer.test.ts` | 新增：播放列表解析、会话窗口推进 |
+| `src/lib/aggregate.test.ts` | 新增：同名合并、分类映射 |
+| `src/app/api/tvbox/cms/route.test.ts` | 新增：`ac=list` / `ac=class` / `wd=` / `ac=detail&ids=` 各分支 |
+| `src/lib/video-prefetcher.test.ts`、`src/lib/m3u8.test.ts` | 扩充：在途去重、代理地址包装与还原 |
+
+---
+
+## 快速开始
 
 ### Docker（推荐）
 
+上游的镜像（`ghcr.io/librespark/libretv`）是**上游代码**，不含本分支的改动。要跑本分支，请从源码构建（`docker-compose.yml` 里 `image:` 默认指向上游镜像，**必须带 `--build`**，否则 `docker compose pull` 拉到的是上游代码）：
+
 ```bash
-# 在 .env 中设置 PASSWORD
+git clone https://github.com/jeffrey-zhang/LibreTV.git
+cd LibreTV
+
 echo "PASSWORD=your-password" > .env
 
-# 方式一：拉取发布镜像（零构建）
-docker compose pull && docker compose up -d
-
-# 方式二：源码构建
 docker compose up -d --build
 ```
 
-### Docker Compose
+`docker-compose.yml` 里含完整注释版本。默认监听 8080。
+
+> **缓存目录**：镜像在运行阶段已创建并授权 `/app/.cache`（属主 `nextjs`），默认即可写入 `/app/.cache/segments`，无需额外配置。若希望缓存**在容器重建后仍然保留**，可选挂卷：`-v libretv-cache:/app/.cache`。挂卷后目录属主由卷初始化决定，若出现不可写，用 `SERVER_CACHE_DIR` 指到可写路径或调整卷目录属主。不挂卷时容器重建即清空缓存（功能不受影响，只是首播要重新回源）。
+
+### Docker Compose（自定义）
 
 ```yaml
 services:
   libretv:
-    image: ghcr.io/librespark/libretv:latest
+    build: .
     container_name: libretv
     restart: unless-stopped
     ports:
       - "8080:8080"
+    volumes:
+      - libretv-cache:/app/.cache      # 可选：让服务端分片缓存在容器重建后仍保留
     environment:
-      - PASSWORD=change-me   # 必填：访问密码，务必修改
-      # - PROXY_SECRET=your-secret          # 会话/代理签名密钥，多实例部署建议设置
+      - PASSWORD=change-me             # 必填：访问密码，务必修改
+      # - SERVER_CACHE_DIR=/app/.cache/segments   # 一般无需设置，镜像已建好并授权 .cache
+      # - DISABLE_AUTH=1               # 仅可信局域网：关闭登录验证
+      # - SERVER_CACHE=1               # 服务端分片缓存（默认开）
+      # - SERVER_CACHE_MAX_BYTES=4294967296   # 4GB
+      # - SERVER_PREFETCH=1            # 服务端并发预取（默认开）
+      # - TVBOX_TOKEN=your-token       # TVBox 口令；不设则用 PASSWORD
       # - DEFAULT_SOURCES=[{"name":"示例源","url":"https://example.com/api.php/provide/vod"}]
       # - DEFAULT_LIVE_SOURCES=[{"name":"示例直播源","url":"https://example.com/list.m3u"}]
-      # - DEFAULT_SUBSCRIPTIONS=["https://example.com/sources.json"]  # 预置订阅，自动导入点播源+直播源
-      # - DEFAULT_RECOMMEND_SOURCE=douban  # 首页推荐数据源默认值（douban/bangumi/hot-list），仅对未主动选择过的用户生效
-      # - LIVE_ALLOW_PRIVATE=1              # 自建内网 IPTV 源时开启
+      # - DEFAULT_SUBSCRIPTIONS=["https://example.com/sources.json"]
+      # - LIVE_ALLOW_PRIVATE=1         # 自建内网 IPTV 源时开启
+
+volumes:
+  libretv-cache:
 ```
 
-> 其余可选变量见下方[环境变量](#环境变量)表；仓库内的 `docker-compose.yml` 含完整注释版本（含 `build: .` 源码构建分支）。
+> 💡 **对外提供服务建议套上 HTTPS**：登录密码在 POST body 中以明文传输，公网 HTTP 会被中间人看到，推荐用反向代理（Nginx / Caddy / Traefik）或 Cloudflare 终结 TLS。登录本身**不依赖 HTTPS**：会话 cookie 的 `Secure` 标记按 `x-forwarded-proto` 自动推导；需要强制指定时用 `COOKIE_SECURE`。
+
+### 免 Docker 运行（standalone）
+
+用上游 Releases 的预构建包部署时，**源码改动不会包含在内**（包是上游代码编译的产物），需要用 `deploy/standalone/` 下的脚本给编译产物打补丁：
 
 ```bash
-docker compose pull && docker compose up -d
-```
-
-> 💡 **对外提供服务建议套上 HTTPS**：登录密码在 POST body 中以明文传输，公网 HTTP 会被中间人看到，推荐用反向代理（Nginx / Caddy / Traefik）或 Cloudflare 终结 TLS。
-> 登录本身**不依赖 HTTPS**：会话 cookie 的 `Secure` 标记按请求协议（`x-forwarded-proto`）自动推导，`http://服务器IP:端口` 也能正常登录，不会再出现"密码正确却无法登录"。需要强制指定时用 `COOKIE_SECURE`。
-
-镜像发布在 GHCR 与 Docker Hub：`ghcr.io/librespark/libretv` 与 `docker.io/bestzwei/libretv`
-（`latest` / `主.次` / 完整版本号三个 tag，`linux/amd64` 与 `linux/arm64` 双架构，
-两个 registry 的镜像 digest 一致）。需要固定版本时在 `.env` 中设置
-`LIBRETV_IMAGE=ghcr.io/librespark/libretv:<版本>`。
-
-> 版本号以 `package.json` 为单一来源，部署后可用 `/api/status` 返回的 `version` 字段核对。详见[部署文档](https://libretv.is-an.org/wiki/Deployment.html)。
-
-### 免 Docker 运行（预构建包）
-
-每个版本都会在 [Releases](https://github.com/LibreSpark/LibreTV/releases) 附一个 `libretv-<版本>-standalone.tar.gz` 与对应的 `SHA256SUMS`，解压后直接用 Node 启动：
-
-```bash
-# 版本号替换为 Releases 中的实际版本（也可用 /api/status 返回的 version 核对）
-VER="<版本>"
-mkdir -p libretv                      # 包内没有顶层目录，目标目录必须先存在
+VER="<上游版本>"
+mkdir -p libretv
 tar -xzf "libretv-${VER}-standalone.tar.gz" -C libretv
 cd libretv
+
+# 把 deploy/standalone/* 复制到程序目录的 tools/ 下，然后依次执行
+./tools/disable-auth.sh               # 关闭登录密码（可选）
+./tools/apply-ui-patch.sh             # 宽屏适配
+./tools/apply-nav-patch.sh            # 顶栏「点播」入口
+./tools/apply-extra-script-patch.sh   # 加载 public/ltv-extra.js
+
 PASSWORD=your-password PORT=8080 node server.js
 ```
 
-> 不传 `PORT` 时监听 **3000**（standalone 的 `server.js` 默认值），与 Docker 镜像内的 8080 不同，按需显式指定即可。
+> 这些脚本会直接修改 `.next/` 下的编译文件，**升级预构建包后需要重新执行**。不传 `PORT` 时 standalone 的 `server.js` 默认监听 **3000**，与 Docker 镜像内的 8080 不同。
+>
+> 静态文件不在预构建包里，需要另外从本仓库复制到程序目录的 `public/`：`discover.html`、`ltv-extra.js`、`tvbox.json`、`bl-catalog.json`。
+>
+> `live-curated.m3u`（精选直播列表）不随仓库分发，部署后运行 `python3 tools/refresh-live.py` 自行探活生成。
+>
+> ⚠️ 用预构建包部署时，`/api/tvbox/*`、`/api/status` 的缓存字段、服务端缓存与预取这些**服务端新路由 / 新逻辑不在包里**，只能通过源码构建获得。
 
-包内是 Next.js standalone 产物（`server.js` + `public` + 静态资源 + 运行时依赖），**与 CPU 架构无关**，x86_64 / arm64 / armv7 都能跑，适合用不了 Docker 的设备（如 ARMv7 路由器）。环境变量与 Docker 部署一致（`PASSWORD`、`PORT` 等），需要 Node 18+；包内不含 `sharp`（本项目不开图片优化，封面走代理原图）。
-
-### 手动运行
+### 手动运行（源码）
 
 ```bash
 npm install
+cp deploy/libretv.env.example .env   # 按需修改
 PASSWORD=your-password npm run build
-PASSWORD=your-password npm start   # 监听 8080
+PASSWORD=your-password npm start     # 监听 8080
 ```
 
-### 环境变量
+需要 Node.js 18+。
+
+---
+
+## 配置项
+
+### 本分支新增的环境变量
+
+以下 12 项已列在仓库根目录的 [`.env.example`](./.env.example) 末尾（一节「本版本新增」，全部为注释状态，注释里的值即默认值，取消注释即可覆盖），键名与默认值与下表一一对应；本机部署的精简示例见 [`deploy/libretv.env.example`](./deploy/libretv.env.example)。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DISABLE_AUTH` | 未设置 | 设为 `1` 关闭登录验证，打开即用。**仅限个人设备 / 可信局域网，对公网提供服务时不要开** |
+| `SERVER_CACHE` | `1` | 服务端分片缓存开关，`0` 关闭。关闭后 `/api/proxy` 分片一律回源，`X-Cache` 不再出现 |
+| `SERVER_CACHE_DIR` | `./.cache/segments` | 缓存目录（相对 `process.cwd()`）。Docker 部署要持久化请挂卷并指向挂载点 |
+| `SERVER_CACHE_MAX_BYTES` | `4294967296`（4GB） | 缓存容量上限，超出后按最近最少使用淘汰。非数字或非法值回落到默认 |
+| `SERVER_CACHE_TTL_MS` | `259200000`（72h） | 条目有效期；`0` 表示永不过期。写入时刻记在旁路 `.meta`，与 mtime 分离 |
+| `SERVER_PREFETCH` | `1` | 服务端并发预取开关，`0` 关闭 |
+| `SERVER_PREFETCH_CONCURRENCY` | `6` | 同时下载的分片数，取值 1~12。默认保持 6，避免多会话叠加把采集站打爆 |
+| `SERVER_PREFETCH_AHEAD` | `100` | 从播放位置往后预取的片数上限，取值 5~5000 |
+| `SERVER_PREFETCH_IDLE_MS` | `600000`（10 分钟） | 多久没有播放动静就停止预取，取值 30000~21600000 |
+| `SERVER_PREFETCH_TIMEOUT_MS` | `15000` | 单个分片下载超时，取值 3000~120000 |
+| `TVBOX_TOKEN` | 未设置（回退 `PASSWORD`） | TVBox 接口口令，用于 `?t=<口令>`；未设置时用 `PASSWORD` |
+| `NEXT_PUBLIC_SERVER_MEDIA_PROXY` | `1` | 浏览器点播 m3u8 是否包装为本站 `/api/proxy`；设 `0` 回滚为直连采集站（**需要重新构建**，Next 只把 `NEXT_PUBLIC_` 前缀内联进浏览器包） |
+
+> 客户端侧的「缓存下载并发」（2~6 路，默认 6）保存在浏览器设置里，不是环境变量，路径为「设置 → 偏好设置 → 播放与过滤」。
+
+### 上游环境变量（原样保留）
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `PASSWORD` | 是 | 访问密码；未设置时站点会提示管理员配置 |
+| `PASSWORD` | 是 | 访问密码；未设置时站点会提示管理员配置（`DISABLE_AUTH=1` 时不需要） |
 | `PROXY_SECRET` | 否 | 会话/代理签名密钥；不设置时从 PASSWORD 派生（多实例部署建议显式设置） |
-| `DEFAULT_SOURCES` | 否 | 预置采集站（JSON 数组），用户端自动出现且默认勾选，详见[配置文档](https://libretv.is-an.org/wiki/Configuration.html) |
-| `REQUEST_TIMEOUT` | 否 | 代理上游请求超时（毫秒），默认 8000 |
+| `DEFAULT_SOURCES` | 否 | 预置采集站（JSON 数组），用户端自动出现且默认勾选 |
+| `REQUEST_TIMEOUT` | 否 | 代理上游请求超时（毫秒），默认 8000。首包慢的视频 CDN 偏短，容易截断分片，可按需调大到 30000 |
 | `MAX_RETRIES` | 否 | 代理请求重试次数，默认 1 |
-| `SEARCH_MAX_PAGES` | 否 | 每个搜索源最多抓取的页数（1-50，默认 5）。第一页会读取源站 `pagecount`，实际页数 = min(源站总页数，该值)；页间并行请求，单页失败只丢该页 |
-| `SEARCH_SOURCE_TIMEOUT_MS` | 否 | 单个搜索源的总死线（毫秒，3s-60s，默认 10000）：该源所有分页请求须在时限内完成，到点中断并将其标记为「超时」；健康度自动停用也以此为超时判定依据 |
-| `USER_AGENT` | 否 | 代理请求使用的 UA（豆瓣封面防盗链等场景），默认 Chrome UA |
+| `SEARCH_MAX_PAGES` | 否 | 每个搜索源最多抓取的页数（1-50，默认 5） |
+| `SEARCH_SOURCE_TIMEOUT_MS` | 否 | 单个搜索源的总死线（毫秒，3s-60s，默认 10000） |
+| `USER_AGENT` | 否 | 代理请求使用的 UA，默认 Chrome UA |
 | `FALLBACK_CORS_PROXY` | 否 | 豆瓣推荐数据直连被拒时降级使用的 CORS 代理地址 |
-| `COOKIE_SECURE` | 否 | 显式覆盖会话 cookie 的 `Secure` 标记（`true` / `false`）；默认按 `x-forwarded-proto` 自动推导。反向代理终结了 TLS 但没传这个头时，cookie 不会带 `Secure`（不影响登录，但少了这层保护），设 `true` 可强制 |
-| `60S_API_BASE` | 否 | 影视榜单推荐源（60s API）实例地址，默认 `https://60s.crystelf.top`；有限流，高频使用可[自部署](https://github.com/vikiboss/60s) |
-| `DEFAULT_LIVE_SOURCES` | 否 | 预置直播源（M3U 订阅），JSON 数组：`[{"name":"源名","url":"https://.../list.m3u","epg":"https://.../epg.xml.gz"}]`，`epg` 为可选的 XMLTV 节目单地址 |
-| `DEFAULT_SUBSCRIPTIONS` | 否 | 预置数据源订阅（LibreTV-SourceList JSON 链接，也接受 TVBOX 配置与接口目录地址），JSON 数组：`["https://.../sources.json", {"url":"https://.../list.json","name":"名称","refreshDays":10}]`。首次访问自动导入点播源与直播源，之后按 `refreshDays`（1-365，缺省 1 天）静默刷新；用户删除后不再自动加回。`refreshDays` 只是初始值，用户在源管理面板改过之后以面板设置为准 |
-| `DEFAULT_RECOMMEND_SOURCE` | 否 | 首页推荐数据源的默认值（`douban` / `bangumi` / `hot-list`，出厂默认 `hot-list`）；仅对未在设置中主动选择过的用户生效，用户的选择始终优先 |
+| `COOKIE_SECURE` | 否 | 显式覆盖会话 cookie 的 `Secure` 标记（`true` / `false`），默认按 `x-forwarded-proto` 推导 |
+| `60S_API_BASE` | 否 | 影视榜单推荐源（60s API）实例地址 |
+| `DEFAULT_LIVE_SOURCES` | 否 | 预置直播源（M3U 订阅），JSON 数组：`[{"name":"源名","url":"...","epg":"..."}]` |
+| `DEFAULT_SUBSCRIPTIONS` | 否 | 预置数据源订阅（LibreTV-SourceList JSON 链接，也接受 TVBOX 配置与接口目录地址） |
+| `DEFAULT_RECOMMEND_SOURCE` | 否 | 首页推荐数据源默认值（`douban` / `bangumi` / `hot-list`） |
 | `LIVE_ALLOW_PRIVATE` | 否 | 设为 `1` 时允许直播流代理访问内网/保留地址（自建 IPTV 场景），默认关闭以维持 SSRF 防护 |
-| `HTTPS_PROXY` / `HTTP_PROXY` | 否 | 出网代理地址（如 `http://127.0.0.1:7897`）。采集站被 Cloudflare 拦截、或目标站在本地网络不可达时使用；不设置则直连。**系统代理设置（macOS/Windows 系统代理）不会被 Node 继承，必须在此显式配置**，否则表现为「浏览器能访问、服务端请求却 403/超时」。**注意：走代理时连接层的 SSRF / DNS Rebinding 校验不再生效**（TCP 与 DNS 由代理完成），仅保留应用层校验，请只配置可信代理 |
-| `NO_PROXY` / `no_proxy` | 否 | 例外列表（逗号分隔），命中的目标直连不走代理。建议把视频 CDN 域名加进来，避免播放流量绕行代理导致卡顿 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 否 | 出网代理地址。**系统代理设置不会被 Node 继承，必须显式配置**；走代理时连接层的 SSRF / DNS Rebinding 校验不再生效，请只配置可信代理 |
+| `NO_PROXY` / `no_proxy` | 否 | 例外列表（逗号分隔），命中的目标直连不走代理。建议把视频 CDN 域名加进来 |
 
-## 使用说明
+---
+
+## 使用说明（上游功能，未改动）
 
 1. **添加点播源**：设置 → 源管理 → 点播源 → 添加 API，填入 Apple CMS 采集站地址（如 `https://example.com/api.php/provide/vod`），可选填详情页地址（部分源需要爬详情页提取播放地址）。
 2. **搜索**：勾选点播源后输入片名；搜索通过服务端聚合，个别源失败不影响整体结果。
-3. **播放**：详情弹窗选择剧集进入 `/watch`；支持快捷键（空格/←→/↑↓/F/Alt+←→）、移动端长按 3 倍速、自动连播、换源测速。观看/暂停时后续分片自动缓存到本地（设置可关），播放页可「下载本集」（TS/MP4）离线观看。播放页「跳过标记」可标记片头/中段/片尾区间（快捷键 Shift+I 片头结束、Shift+O 片尾开始、Shift+S·Shift+E 中段区间），之后同剧各集与同名资源自动跳过——片头/中段跳到片段末尾，片尾则直接结束本集（是否连播下一集由自动连播决定），三类片段共用「自动跳过片段」一个开关；跳过时提示条带「撤销」，「跳过标记」侧栏可逐剧关闭、微调边界、试跳起点/终点（记录与试跳都会先暂停），命中区间在进度条上着色。侧栏是非模态的：不遮画面、不挡播放器点击，可以一边看一边标。
+3. **播放**：详情弹窗选择剧集进入 `/watch`；支持快捷键（空格/←→/↑↓/F/Alt+←→）、移动端长按 3 倍速、自动连播、换源测速。播放页可「下载本集」（TS/MP4）离线观看，可标记片头/中段/片尾并自动跳过。
 4. **进度与历史**：自动保存在本设备 IndexedDB，仅定位信息入库，播放时自动同步最新剧集。
 5. **配置迁移**：设置 → 数据 → 配置导入导出（兼容旧版 LibreTV-Settings JSON 的历史记录迁移）。
 
-## 直播 / IPTV
+### 缓存相关的可见行为（本分支）
 
-1. **添加直播源**：设置 → 源管理 → 直播源 → 填入 M3U/M3U8 地址（可选填 XMLTV 节目单地址），添加后自动探活并显示频道数量；也可在「源管理 → 数据源订阅」中与点播源一起订阅导入；部署者还可用 `DEFAULT_LIVE_SOURCES` 环境变量预置。
-2. **观看**：进入「直播」页，按分组标签筛选或搜索频道，点击即播；支持 HLS（m3u8）与 HTTP-FLV 两种直播流，直连失败自动走代理通道重试。
+- 播放页开始播放后，服务端会按 6 路并发预取后续分片，磁盘占用会随观看增长（默认上限 4GB，LRU 淘汰）。
+- `curl -I "http://<host>:8080/api/proxy?url=<分片地址>"` 看 `X-Cache` 判断是否命中；`/api/status` 的 `serverCache.bytes` / `files` 看用量，`serverWarm` 看预取会话。
+- 想清空服务端缓存：删掉缓存目录内容即可（或重启并清空 `SERVER_CACHE_DIR`）。客户端缓存仍在「设置 → 源管理 → 缓存」里单独清空。
+
+---
+
+## 直播 / IPTV（上游功能，未改动）
+
+1. **添加直播源**：设置 → 源管理 → 直播源 → 填入 M3U/M3U8 地址（可选填 XMLTV 节目单地址）；也可在「数据源订阅」中导入，或用 `DEFAULT_LIVE_SOURCES` 预置。
+2. **观看**：进入「直播」页，按分组标签筛选或搜索频道，点击即播；支持 HLS（m3u8）与 HTTP-FLV，直连失败自动走代理通道重试。
 3. **节目单**：频道带 `tvg-id` 且订阅配置了 EPG 地址时，展示当前/接下来节目与播放进度。
 4. **收藏与导出**：频道可收藏；订阅可一键导出为标准 M3U 文件，供 PotPlayer / VLC 等外部播放器使用。
 
-完整说明见 [直播 / IPTV 文档](https://libretv.is-an.org/wiki/Live-IPTV.html)。
+本分支的精选直播列表**不随仓库分发**：部署后运行 `python3 tools/refresh-live.py`，脚本会收集多个公开播放列表、逐频道探活到分片一级，生成 `public/live-curated.m3u`；`public/tvbox.json` 里已预置对应的精选直播条目。列表由本机托管，需放行内网地址（`LIVE_ALLOW_PRIVATE=1`）。
 
 > ⚠️ 项目不内置任何频道源，也不存储、不制作任何直播内容，仅提供第三方公开播放列表的解析与播放能力，内容的合法性由对应数据源负责。内网自建源默认被 SSRF 防护拦截，自部署者可显式设置 `LIVE_ALLOW_PRIVATE=1` 放行。
 
-## 数据源订阅 / 分享
+---
 
-数据源（点播源 + 直播源）可以 **导出为一份 JSON → 托管到公开 URL → 他人在「设置 → 源管理 → 数据源订阅」里填入该 URL 订阅**。
+## 数据源订阅 / 分享（上游功能，未改动）
 
-托管地址没有特殊要求，可用 [npoint.io](https://www.npoint.io/) 免费托管 JSON（粘贴内容即可得到一个公开 URL），Gist、对象存储、任意静态托管同样可用。
+数据源（点播源 + 直播源）可以 **导出为一份 JSON → 托管到公开 URL → 他人在「设置 → 源管理 → 数据源订阅」里填入该 URL 订阅**。托管地址没有特殊要求（npoint.io、Gist、对象存储、任意静态托管均可），订阅由**服务端**拉取（拉取前经过 SSRF 校验），因此无需配置 CORS。
 
 ### 订阅格式（LibreTV-SourceList JSON）
 
@@ -172,115 +386,102 @@ PASSWORD=your-password npm start   # 监听 8080
 }
 ```
 
-**字段说明**：
-
 | 字段 | 位置 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
-| `name` | 顶层 | string | 否 | 列表名称，订阅后显示在订阅条目上；缺省时显示订阅地址主机名 |
-| `version` | 顶层 | number | 否 | 格式版本，当前为 `2`（新增 `liveSources`）；导入端目前忽略该字段 |
-| `sources` | 顶层 | array | 否 | **点播源**数组（Apple CMS 采集站），最多 100 个，超出部分截断 |
+| `name` | 顶层 | string | 否 | 列表名称，订阅后显示在订阅条目上 |
+| `version` | 顶层 | number | 否 | 格式版本，当前为 `2`（新增 `liveSources`） |
+| `sources` | 顶层 | array | 否 | **点播源**数组（Apple CMS 采集站），最多 100 个 |
 | `sources[].name` | 项 | string | 否 | 源显示名；缺省时使用 URL 主机名 |
-| `sources[].url` | 项 | string | **是** | Apple CMS 采集接口地址（公网 http/https），结尾 `/` 自动去除 |
-| `sources[].detail` | 项 | string | 否 | 详情页根地址，用于列表接口拿不到播放地址、需要爬详情页提取 m3u8 的源 |
-| `sources[].isAdult` | 项 | boolean | 否 | 成人内容标记，默认 `false`。标记为 `true` 的源名称旁显示 **(18+)** 徽章；设置中的「成人内容过滤」开启（默认开启）时该源不可勾选、不参与搜索，需先关闭过滤才能启用 |
-| `liveSources` | 顶层 | array | 否 | **直播源**数组（M3U 播放列表），最多 50 个，超出部分截断 |
-| `liveSources[].name` | 项 | string | 否 | 源显示名；缺省时使用 URL 主机名 |
+| `sources[].url` | 项 | string | **是** | Apple CMS 采集接口地址（公网 http/https） |
+| `sources[].detail` | 项 | string | 否 | 详情页根地址，用于列表接口拿不到播放地址、需爬详情页的源 |
+| `sources[].isAdult` | 项 | boolean | 否 | 成人内容标记，默认 `false` |
+| `liveSources` | 顶层 | array | 否 | **直播源**数组（M3U 播放列表），最多 50 个 |
+| `liveSources[].name` | 项 | string | 否 | 源显示名 |
 | `liveSources[].url` | 项 | string | **是** | M3U 播放列表地址（http/https） |
-| `liveSources[].epg` | 项 | string | 否 | XMLTV 节目单地址（`xml` / `xml.gz`），用于 `/live` 页展示节目单；地址非法时只丢弃该字段、保留整条源 |
+| `liveSources[].epg` | 项 | string | 否 | XMLTV 节目单地址（`xml` / `xml.gz`） |
 
-**兼容与限制**：
+**兼容与限制**：只写 `sources` 的老订阅照常可用，只写 `liveSources` 则是纯直播订阅；裸数组视为点播源；按 `url` 去重；点播源需为公网地址（内网/回环/保留地址静默过滤），直播源在 `LIVE_ALLOW_PRIVATE=1` 时可用内网地址。
 
-- 只写 `sources` 的老订阅照常可用（纯点播），只写 `liveSources` 则是纯直播订阅；两者都缺时提示「订阅内容格式不正确」；裸数组 `[{ "name": "...", "url": "..." }]` 视为点播源；
-- 按 `url` 去重（先到先得）；非 http(s) 地址会被过滤；**点播源**另需为公网地址（内网/回环/保留地址会被静默过滤），**直播源**在部署者设置 `LIVE_ALLOW_PRIVATE=1` 时可使用内网自建源地址；
-- 订阅由**服务端**拉取（拉取前经过 SSRF 校验），因此订阅地址**无需配置 CORS**，Gist、对象存储、任意静态托管均可。
+### 兼容 TVBOX 配置与接口目录
 
-### 兼容 TVBOX 配置
+订阅地址也可以直接填 **TVBOX 配置**（`{"sites": [...], "lives": [...], "parses": [...]}`），服务端按内容结构自动识别：导入 `sites` 中 `type: 1` 的 JSON 接口、`lives` 中 `type: 0` 的 M3U；`type: 3` 的 Spider 站点需要 TVBOX 自身的 Spider 引擎，Node 侧无法执行，会跳过并如实计数（TVBOX 配置常含上百条站点且以 Spider 为主，只导入个位数到十几个属正常现象）。也可以填**接口目录**（裸数组，元素为 `{ "name": "...", "baseUrl": "..." }`）。
 
-订阅地址也可以直接填 **TVBOX 配置**（形如 `{"sites": [...], "lives": [...], "parses": [...]}`）：服务端按内容结构自动识别格式，无需手动选择。
-
-- **点播源**：导入 `sites` 中 `type: 1` 的 JSON 接口（即 Apple CMS 采集站）；部分共享配置省略 `type` 或写成 `0`，但地址命中 `api.php/provide/vod` 时同样导入；站点自身标记 `searchable: 0`（不可搜索）时跳过；
-- **直播源**：导入 `lives` 中 `type: 0`（或省略）的 M3U 播放列表，`epg` 字段一并带上；txt 频道列表与单仓 JSON 不支持；
-- **Spider 类站点会跳过**：`type: 3` 的 Spider（`csp_*` / `.jar` / `.js` / `.py`）需要 TVBOX 自身的 Spider 引擎才能运行，Node 侧无法执行；XML 接口、外链 JSON 同理。被跳过的条目不影响其余导入，导入结果会如实提示，如「已同步 8 个点播源、2 个直播源（TVBOX 配置）；跳过 96 个不可用条目（Spider 引擎 92、XML 接口 4）」；
-- TVBOX 配置常含上百条站点且以 Spider 为主，**只导入个位数到十几个属正常现象**；
-- **格式容错**：配置里的 `//` 注释、尾随逗号、字符串内未转义的换行会自动修正后再解析（共享配置中很常见，TVBOX 客户端用的 fastjson 同样容忍这些写法）；
-- 其他限制：订阅地址需直接返回 JSON（Base64 / 压缩包装的分享链接不支持）；TVBOX「多仓」配置（顶层为 `urls` 数组）不支持，请填单仓配置；地址公网校验、去重与数量上限与上方格式完全一致。
-
-### 兼容接口目录（source-catalog）
-
-订阅地址也可以填一份**接口目录**——裸数组，元素为 `{ "name": "...", "baseUrl": "..." }`：
-
-```json
-[
-  { "name": "示例接口", "baseUrl": "https://example.com/api.php/provide/vod" },
-  { "name": "已停用的接口", "baseUrl": "https://old.example.com/api.php/provide/vod", "enabled": false }
-]
-```
-
-- 只导入 `baseUrl`（点播接口），**不含直播源**；`enabled` 缺省视为启用，写 `false` 的条目跳过并在结果里计数；
-- 顶层数组**全部条目都带 `baseUrl`** 才按接口目录解析；混用 `baseUrl` 与 `url` 两种条目会直接报格式错误，避免其中一批被静默丢弃；
-- 地址归一化、去重与数量上限与 LibreTV 源列表一致（`baseUrl` 去尾部斜杠与空的 `?` / `#`）。
+> ⚠️ 这与本分支新增的「**聚合接口**」是两件事：订阅导入是「把别人的多个源加进本站」；`/api/tvbox/cms` 是「把本站的多个源合成一个接口给 TVBox 用」。前者上游已有，后者是本分支新增。
 
 ### 订阅行为
 
-- **订阅**：设置 → 源管理 → 数据源订阅 → 填入订阅地址 → 「订阅」，导入的点播源自动勾选、直播源自动启用，均带「订阅」标识，条目上显示「点播 N · 直播 M」；
-- **同步**：订阅条目上的 **⟳** 手动强制同步，整体替换该订阅名下的点播源与直播源；
-- **自动刷新**：每个订阅可单独设置刷新周期（条目上的周期下拉：关闭 / 1 / 3 / 7 / 14 / 30 天，默认**关闭**即纯手动）。设为 N 天后，打开站点时检查是否到期，到期才在后台静默同步；单次最多刷新 5 个、并发 2 个，页面不可见或离线时跳过，不阻塞首屏。连续失败 3 次自动暂停该订阅（条目显示「已暂停」），手动同步成功或改周期后恢复计数。环境变量 `DEFAULT_SUBSCRIPTIONS` 里的 `refreshDays` 只作为**初始值**，用户在面板里改过之后以面板为准；
-- **管理边界**：订阅源以远端列表为准，单独编辑会在下次同步时被覆盖，单独移除会在重新同步时恢复；如需调整请改远端列表，或直接删除整个订阅。删除订阅时点播源全部移除；直播源为**多归属共享**——同一 M3U 可被多个订阅引用（名称/EPG 以首次导入为准），删除订阅或远端列表中移除该源后再同步，都只摘除本订阅的引用，仅当不再被任何订阅引用时才移除该源，手动添加的源不受同步影响，**收藏的频道始终保留**；
-- **导出分享**：设置 → 源管理 → 数据源订阅 → 「导出数据源」，把当前全部点播源与直播源（预置 + 手动 + 订阅，按 URL 去重）导出为上述 JSON；也可用「发布为链接」，把当前**已勾选启用**的源一键上传到公开粘贴板（paste.rs，失败自动降级 0x0.st），直接返回可填入订阅框的 URL，无需自备托管。注意：发布的内容**公开可读**，且每次发布生成新链接、不支持覆盖更新，需长期稳定请用导出 + 自行托管。
+- **订阅**：设置 → 源管理 → 数据源订阅 → 填入地址 → 「订阅」，导入的点播源自动勾选、直播源自动启用；
+- **同步**：订阅条目上的 **⟳** 手动强制同步，整体替换该订阅名下的源；
+- **自动刷新**：每个订阅可单独设置周期（关闭 / 1 / 3 / 7 / 14 / 30 天，默认关闭）；连续失败 3 次自动暂停；
+- **导出分享**：可导出为上述 JSON，也可「发布为链接」上传到公开粘贴板。发布内容**公开可读**，需长期稳定请自行托管。
 
-> 订阅由服务端拉取（经过 SSRF 校验），因此订阅地址无需配置 CORS。完整说明见 [数据源文档](https://libretv.is-an.org/wiki/Data-Sources.html)。
+---
 
-## 开发
+## 开发与测试
 
 ```bash
 npm install
 PASSWORD=dev-password npm run dev   # http://localhost:8080
-npm test                            # 核心库单元测试（cms-parser / m3u8 / ssrf）
+npm test                            # vitest：缓存、预取、聚合、TVBox 路由、m3u8、ssrf
 npm run typecheck
+npm run lint
 ```
 
-测试范围、发布流程与文档结构见 [开发文档](https://libretv.is-an.org/wiki/Development.html)。
+本分支新增的测试覆盖：服务端分片缓存的读写 / TTL / LRU、预取会话窗口、跨源同名合并与分类映射、TVBox 聚合接口的四个分支（`ac=list` / `ac=class` / `wd=` / `ac=detail&ids=`）。
 
-## 发布新版本
+> 上游的「发布新版本」流程（`npm version` + GitHub Actions 自动构建并推送 `ghcr.io/librespark/libretv`）是**针对上游仓库**配置的，本仓库不发布自己的镜像；自托管请按上面的「Docker（推荐）」用 `docker compose up -d --build` 从源码构建。版本号仍以 `package.json` 为单一来源，部署后可用 `/api/status` 的 `version` 字段核对。
 
-版本号以 `package.json` 为单一来源，发布镜像由 GitHub Actions 自动完成：
+### 维护脚本
+
+两个脚本都需要本站正在运行（默认 `http://127.0.0.1:8080`），密码从 `.env` 读取：
 
 ```bash
-npm version patch       # 或 minor / major；会更新 package.json 并打 git tag
-git push && git push --tags
+python3 tools/refresh-live.py   # 重新探活并生成 public/live-curated.m3u
+python3 tools/refresh-bl.py     # 重新生成 public/bl-catalog.json
 ```
 
-CI 校验通过后自动构建并推送 `ghcr.io/librespark/libretv:<版本>`（详见[部署文档](https://libretv.is-an.org/wiki/Deployment.html)）。
+---
 
-## 安全说明
+## 已知限制 / 注意事项
 
-- 密码只保存在服务端环境变量中，前端不持有任何可重放凭证。
-- 登录接口有 IP 速率限制（10 次 / 10 分钟）。
-- 代理内置 SSRF 防护：拒绝内网/保留地址（含 DNS 解析后校验），仅放行 http(s)。
-- 未登录会话仅允许代理图片类目标（豆瓣封面防盗链需要）。
+1. **TVBox 的 `t` 参数双用（口令 vs 分类）**：苹果 CMS 用 `t` 表示分类 ID，本分支的口令鉴权也用 `t`，两者会互相干扰：配置地址写成 `...cms?t=<口令>` 时，TVBox 追加的 `t=<分类>` 与已有 `t` 重复，实际生效的是口令，**分类筛选失效**；不在地址上带口令时，分类请求（`t=<分类>`）又会被口令校验拦下。聚合搜索（`wd=`）、详情（`ids=`）、纯分类列表（`ac=class`）不受影响。建议：可信局域网内用 `DISABLE_AUTH=1`，或需要鉴权时以搜索为主。
+2. **分类数据依赖各采集站自己的分类命名**：某个站没有「泰国剧」这个分类，该分类下自然没有它的内容；分类映射是「按中文名匹配」，站方改名会需要同步调整规则。
+3. **缓存只省重复回源**：首次播放仍需等采集站；片源速度随时段波动，实测数字会起伏。带 `Range` 的请求（拖动）不入缓存。
+4. **缓存占磁盘**：默认上限 4GB、TTL 72 小时，按 LRU 淘汰；容器部署要持久化需挂卷，否则重建即清空。
+5. **缓存与预取状态在进程内存**：多实例部署不共享，`serverWarm` 只反映当前实例；预取会话上限 4 个。
+6. **预取会消耗上游带宽**：默认向后 100 片、6 路并发。采集站有限流时把 `SERVER_PREFETCH_CONCURRENCY` 调低或 `SERVER_PREFETCH=0`。
+7. **`public/tvbox.json` 里的地址是示例值**：模板里写的是 `192.168.1.100` 与 `your-mac.local`，**部署时必须改成你的实际局域网 IP / 主机名**，否则电视端连不上；也可以直接用 `/api/status` 的 `tvboxApi`。
+8. **`NEXT_PUBLIC_SERVER_MEDIA_PROXY` 需要重新构建**：它是编译期内联到浏览器包里的，改运行时环境变量无效。
+9. **standalone 预构建包不含服务端新路由**：`/api/tvbox/*`、`/api/status` 新增字段、服务端缓存与预取都只能通过源码构建获得；`deploy/standalone/*` 只补 UI 与免密。
+10. **`DISABLE_AUTH=1` 与公网**：开启后所有接口无鉴权，切勿对公网暴露。
 
-## 衍生作品
+---
 
-| 项目 | 说明 |
-| --- | --- |
-| [OrionTV](https://github.com/orion-lib/OrionTV) | Apple TV / Android TV 客户端（React Native TVOS + Expo），配合 MoonTV 使用 |
-| [LunaTV](https://github.com/MoonTechLab/LunaTV) | 影视聚合站（Next.js），支持 Redis / Upstash 等多存储后端 |
-| [Selene-TV](https://github.com/MoonTechLab/Selene-TV) | Android TV（Leanback）客户端，Kotlin + Compose，对接 MoonTV / Helios |
-| [EchoTV](https://github.com/hoowhoami/EchoTV) | Flutter 全平台客户端（已归档） |
-| [WarHutTV](https://github.com/OuOumm/WarHutTV) | Go + React 的自托管影视聚合站 |
-| [DecoTV](https://github.com/Decohererk/DecoTV) | 聚合播放站（原 KatelyaTV） |
-| [Joyflix](https://github.com/jeffernn/Joyflix-Mac-Objective-C) | macOS 原生影视聚合客户端（Objective-C） |
-| [MoonCakeTV](https://github.com/MoonCakeTV/MoonCakeTV) | 影视聚合搜索站（Next.js），文件存储、一键脚本部署 |
-| [OrangeTV](https://github.com/djteang/OrangeTV) | 跨平台影视聚合播放器（Next.js），Kvrocks/Redis/Upstash 多存储与多端同步 |
-| [MQTV](https://github.com/MaoLikeQvQ/MQTV) | 重构与优化 LibreTV |
-| [NextTV](https://github.com/SeqCrafter/NextTV) | 影视聚合站（Next.js + Zustand），支持弹幕 |
-| [DpadTV](https://github.com/AresCNZJ/DpadTV) | Android TV 原生客户端（Kotlin + Media3/ExoPlayer），对接自建服务端，不依赖 WebView |
-| [LibreTV-for-HarmonyOS](https://github.com/panhaichen-creator/LibreTV-for-HarmonyOS) | HarmonyOS NEXT 原生客户端（ArkTS + ArkUI + AVPlayer） |
+## 同步上游
 
-> 旧版 LibreTV（静态 HTML + Express）完整代码见 [backup-2025 分支](https://github.com/LibreSpark/LibreTV/tree/backup-2025)。
+本仓库已配置 `upstream` remote 指向上游：
+
+```bash
+git remote -v                     # upstream -> https://github.com/LibreSpark/LibreTV.git
+git fetch upstream
+git merge upstream/main
+```
+
+合并时的冲突热点（都是小改动，逐条确认即可）：
+
+- `src/components/header.tsx` 的两处「点播」入口；
+- `src/app/layout.tsx` 的 `/ltv-extra.js` 脚本标签；
+- `src/lib/auth.ts` 的 `isAuthDisabled` 与两处判断；
+- `src/app/globals.css` 末尾的宽屏适配样式；
+- `src/app/watch/page.tsx` 的 `playerUrl` / `mediaUrlForPlayer`；
+- `public/ltv-extra.js` 开头的 `BASELINE_MAP`（记录上一次的点播源顺序，用于迁移浏览器旧数据，调整源顺序时要同步改）。
+
+合并后建议重新构建，并回归：发现页、首页片源推荐、观看历史、TVBox 聚合接口（`?ac=class`、`?wd=`、`?ac=detail&ids=`）、`/api/status` 的缓存字段。
+
+---
 
 ## 免责声明
 
 本项目不存储、不制作任何视频内容，仅提供第三方公开接口的聚合与播放能力，内容的合法性由对应数据源负责。
 
-☕ 觉得有用的话，可以到 [AFDIAN](https://afdian.com/a/veehub) 请我喝杯咖啡。
+本项目不内置任何采集站、直播源或影视资源，所有数据源均由使用者自行添加。请在使用前自行确认所在地区的法律法规与数据源的使用条款；因使用本项目产生的任何法律责任由使用者自行承担。

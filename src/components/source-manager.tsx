@@ -17,7 +17,16 @@ import {
   useSourceTests,
   type TestState,
 } from './settings-shared';
-import { loadCacheSettings, saveCacheSettings, getCacheSummary, clearVideoCache, type CacheSummary } from '@/lib/video-cache';
+import {
+  loadCacheSettings,
+  saveCacheSettings,
+  getCacheSummary,
+  clearVideoCache,
+  CACHE_CONCURRENCY_MIN,
+  CACHE_CONCURRENCY_MAX,
+  DEFAULT_CACHE_CONCURRENCY,
+  type CacheSummary,
+} from '@/lib/video-cache';
 import { EmptyState, Spinner } from './states';
 import { useSourceProbe } from './use-source-probe';
 import { allLiveSources, isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, resolveSource, subKeyPrefix, useAppStore } from '@/lib/store';
@@ -642,6 +651,7 @@ function VideoCachePanel() {
   const [enabled, setEnabled] = useState(() => loadCacheSettings().enabled);
   const [summary, setSummary] = useState<CacheSummary>({ segments: 0, bytes: 0, episodes: 0 });
   const [clearing, setClearing] = useState(false);
+  const [concurrency, setConcurrency] = useState(() => loadCacheSettings().concurrency ?? DEFAULT_CACHE_CONCURRENCY);
 
   const refresh = useCallback(() => {
     void getCacheSummary().then(setSummary);
@@ -667,6 +677,19 @@ function VideoCachePanel() {
           const next = saveCacheSettings({ enabled: v });
           setEnabled(next.enabled);
         }}
+      />
+      <SelectRow
+        label="缓存下载并发"
+        value={String(concurrency)}
+        description="同时下载的分片数。片源对单个连接限速，并发越高缓存越快；默认 6 路（上限）"
+        onChange={(v) => {
+          const next = saveCacheSettings({ concurrency: Number(v) });
+          setConcurrency(next.concurrency ?? DEFAULT_CACHE_CONCURRENCY);
+        }}
+        options={Array.from(
+          { length: CACHE_CONCURRENCY_MAX - CACHE_CONCURRENCY_MIN + 1 },
+          (_, i) => CACHE_CONCURRENCY_MIN + i
+        ).map((n) => ({ value: String(n), label: `${n} 路`, hint: n <= 3 ? '较省带宽' : n >= 6 ? '最快，占用连接最多' : '均衡' }))}
       />
       <div className="flex items-center justify-between text-xs text-faint">
         <span>

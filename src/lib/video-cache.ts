@@ -29,15 +29,32 @@ export interface CacheSettings {
   maxBytesPerEpisode: number;
   /** 全局缓存上限（字节） */
   maxTotalBytes: number;
+  /**
+   * 缓存下载并发数（同时下载的分片数）。实测各片源对单个连接限速约 200~250 KB/s，
+   * 多个连接并行才能把缓存速度提上去；浏览器对同一站点最多同时建立 6 个连接，
+   * 其中要给播放器自己的请求留出余量，所以上限是 6。
+   */
+  concurrency?: number;
 }
 
+/**
+ * 默认并发数：6 路（取上限）。
+ * 实测各片源对单个连接限速，缓存速度主要取决于同时建立的连接数，所以默认取满。
+ * 播放器自己需要的分片直接等预取器的下载结果（见 video-prefetcher 的「在途分片登记」），
+ * 一般不另占连接；卡顿时预取会让出带宽，拖动后旧的下载会立即中止并释放连接。
+ */
+export const DEFAULT_CACHE_CONCURRENCY = 6;
 export const DEFAULT_CACHE_SETTINGS: CacheSettings = {
   enabled: true,
   horizonSeconds: 300,
   maxBytesPerEpisode: 800 * 1024 * 1024,
   maxTotalBytes: 2 * 1024 * 1024 * 1024,
+  concurrency: DEFAULT_CACHE_CONCURRENCY,
 };
 
+/** 并发数可调范围：低于 2 没有并行收益，高于 6 会挤占播放器自己的连接 */
+export const CACHE_CONCURRENCY_MIN = 2;
+export const CACHE_CONCURRENCY_MAX = 6;
 const SETTINGS_KEY = 'libretv-video-cache-settings';
 
 function clamp(value: number, min: number, max: number): number {
@@ -52,6 +69,11 @@ export function normalizeCacheSettings(input: unknown): CacheSettings {
     horizonSeconds: raw.horizonSeconds === 0 ? 0 : clamp(raw.horizonSeconds ?? DEFAULT_CACHE_SETTINGS.horizonSeconds, 60, 7200),
     maxBytesPerEpisode: clamp(raw.maxBytesPerEpisode ?? DEFAULT_CACHE_SETTINGS.maxBytesPerEpisode, 50 * 1024 * 1024, 8 * 1024 * 1024 * 1024),
     maxTotalBytes: clamp(raw.maxTotalBytes ?? DEFAULT_CACHE_SETTINGS.maxTotalBytes, 100 * 1024 * 1024, 20 * 1024 * 1024 * 1024),
+    concurrency: clamp(
+      Math.round(Number(raw.concurrency) || DEFAULT_CACHE_CONCURRENCY),
+      CACHE_CONCURRENCY_MIN,
+      CACHE_CONCURRENCY_MAX
+    ),
   };
 }
 

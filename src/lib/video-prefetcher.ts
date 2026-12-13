@@ -1,6 +1,8 @@
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import {
   buildSegmentCacheKey,
+  CACHE_CONCURRENCY_MAX,
+  DEFAULT_CACHE_CONCURRENCY,
   hasCachedSegment,
   loadCacheSettings,
   putCachedSegmentResilient,
@@ -25,6 +27,52 @@ import {
  *   - horizonSeconds > 0：从当前播放位置向前铺 horizonSeconds 秒，另回看 30s；
  *   - horizonSeconds = 0：无限模式，铺满到片尾（配额交给字节上限 + LRU）。
  */
+
+/**
+ * 正在下载中的分片登记表：预取器与播放器的 loader 共用。
+ *
+ * 没有它时的浪费：播放器向缓存请求下一片时，预取器往往正在下载同一片但还没写完，
+ * 这次请求只能算未命中，于是再开一个连接把同一片重下一遍；同一个分片占了两个连接，
+ * 真正用于预取的连接数就被分走了。登记之后，后到的一方直接等先到的一方下载完成。
+ */
+const inflightSegments = new Map<string, Promise<ArrayBuffer>>();
+
+/** 等待别人正在下载的分片的最长时间：超时后本片留到下一轮再取，避免被挂起的下载卡住 */
+export const INFLIGHT_WAIT_TIMEOUT_MS = 10000;
+
+/**
+ * 各个正在运行的预取器的「插队」处理函数。播放器需要的分片既不在缓存、也没有人正在下载时，
+ * 由预取器把它排到最前面并立即开始下载，同时中止最近开始的一个预取下载来腾出连接。
+ */
+const urgentHandlers = new Set<(url: string) => boolean>();
+
+/**
+ * 播放器请求插队下载某个分片。返回 true 表示已有预取器接手（调用方等它的在途登记即可），
+ * 返回 false 表示没有预取器能接手（缓存关闭、已停止、或不在它的队列里），调用方自行下载。
+ */
+export function requestUrgentSegment(url: string): boolean {
+  for (const handle of urgentHandlers) {
+    if (handle(url)) return true;
+  }
+  return false;
+}
+
+/** 取得正在下载中的分片；没有则返回 undefined */
+export function getInflightSegment(key: string): Promise<ArrayBuffer> | undefined {
+  return inflightSegments.get(key);
+}
+
+/** 登记一个正在下载的分片；成功或失败后自动移除，另有兜底过期时间 */
+export function trackInflightSegment(key: string, pending: Promise<ArrayBuffer>): Promise<ArrayBuffer> {
+  inflightSegments.set(key, pending);
+  const remove = (): void => {
+    if (inflightSegments.get(key) === pending) inflightSegments.delete(key);
+  };
+  pending.then(remove, remove);
+  const expire = setTimeout(remove, 30000);
+  if (typeof expire.unref === 'function') expire.unref();
+  return pending;
+}
 
 export type PrefetchState = 'idle' | 'parsing' | 'running' | 'done' | 'error' | 'disabled';
 
@@ -240,10 +288,13 @@ export class VideoPrefetcher {
     this.windowToTime = durations.slice(0, toIdx).reduce((s, d) => s + d, 0);
     this.currentTime = options.currentTime;
 
-    // 队列：先前向，再回看（已在窗口内的跳过）
+    // 队列：先从播放位置向前（播放器马上要用的排在最前），再由近及远回看。
+    // 不能从窗口起点开始排：窗口起点在播放位置往回 30 秒，那样每次起播或 seek 后的第一轮
+    // 并发都会耗在播放位置后面的分片上，播放器真正需要的下一片只能自己另开连接下载。
+    const curIdx = Math.min(toIdx, indexAtTime(durations, options.currentTime));
     const queue: Array<{ url: string; index: number }> = [];
-    for (let i = fromIdx; i < toIdx; i++) queue.push({ url: parsed.segments[i].url, index: i + 1 });
-    for (let i = Math.max(0, fromIdx - 1); i >= 0; i--) {
+    for (let i = curIdx; i < toIdx; i++) queue.push({ url: parsed.segments[i].url, index: i + 1 });
+    for (let i = Math.max(0, curIdx - 1); i >= 0; i--) {
       const behindStart = durations.slice(0, i).reduce((s, d) => s + d, 0);
       if (options.currentTime - behindStart > (options.lookBehindSeconds ?? 30)) break;
       queue.push({ url: parsed.segments[i].url, index: i + 1 });
@@ -257,18 +308,60 @@ export class VideoPrefetcher {
       return true;
     });
 
+    // 「插队」机制：6 路并发会占满浏览器对同一站点的连接上限，播放器自己的请求就得排队等连接；
+    // hls.js 10 秒收不到首字节会取消并重试，网络慢时表现为长时间卡住。所以播放器缺哪一片，
+    // 就让预取器把这一片排到最前面立即下载，并中止最近开始的一个预取下载来腾出连接。
+    type PrefetchTask = { url: string; index: number };
+    const urgentTasks: PrefetchTask[] = [];
+    // 正在下载的分片及其控制器。中止时要能把它放回队列，否则已经下了一半的分片就白下了
+    const downloading: Array<{ controller: AbortController; task: PrefetchTask }> = [];
+    const abortActive = (): void => {
+      downloading.splice(0).forEach((item) => item.controller.abort());
+    };
+    this.abort.signal.addEventListener('abort', abortActive);
+    const handleUrgent = (url: string): boolean => {
+      if (generation !== this.generation) return false;
+      const idx = taskQueue.findIndex((task) => task.url === url);
+      // 只接自己队列里的分片（下一集的预取器不接手）；已经处理过的也不接，由播放器自己下载
+      if (idx < cursor) return false;
+      const task = taskQueue[idx];
+      taskQueue.splice(idx, 1);
+      urgentTasks.unshift(task);
+      // 腾一条连接：中止最近开始的一个下载，并把它放回队列（之后由空出来的工作线程重下），
+      // 否则这一片的数据白下、缓存里还会留个洞。
+      const victim = downloading.pop();
+      if (victim) {
+        victim.controller.abort();
+        taskQueue.push(victim.task);
+      }
+      return true;
+    };
+    urgentHandlers.add(handleUrgent);
+
     this.setState({ state: 'running', cached: 0, total: taskQueue.length, bytes: 0 });
     let cursor = 0;
     let cached = 0;
     let bytes = 0;
     let lastEvict = Date.now();
-    const concurrency = Math.min(options.concurrency ?? 3, 4);
+    // 并发数可在设置中调整（默认 6，即上限）。浏览器对同一站点最多同时建立 6 个连接，
+    // 播放器需要的分片直接等预取器的下载结果，一般不需要另占连接。
+    const concurrency = Math.min(
+      options.concurrency ?? settings.concurrency ?? DEFAULT_CACHE_CONCURRENCY,
+      CACHE_CONCURRENCY_MAX
+    );
 
     const worker = async (): Promise<void> => {
-      while (cursor < taskQueue.length) {
+      for (;;) {
         if (generation !== this.generation) return;
-        await this.waitForResume(generation);
-        const task = taskQueue[cursor++];
+        // 插队任务（播放器正等着）不受「卡顿时让出带宽」的暂停影响，立即处理
+        let task = urgentTasks.shift();
+        if (!task) {
+          if (cursor >= taskQueue.length) return;
+          await this.waitForResume(generation);
+          if (generation !== this.generation) return;
+          if (cursor >= taskQueue.length) return;
+          task = taskQueue[cursor++];
+        }
         if (!task) return;
         const key = buildSegmentCacheKey(task.url);
         // 窗口重建 / seek / 暂停（horizon=0）都会把早已缓存过的分片重新排进队列。
@@ -281,9 +374,34 @@ export class VideoPrefetcher {
         }
         const started = performance.now();
         try {
-          const res = await fetch(task.url, { signal: this.abort.signal, headers: { Accept: '*/*' } });
-          if (!res.ok) continue;
-          const buffer = await res.arrayBuffer();
+          // 播放器正在下载同一片时直接等它的结果，不再重复下载
+          let pending = getInflightSegment(key);
+          if (!pending) {
+            const controller = new AbortController();
+            const entry = { controller, task };
+            downloading.push(entry);
+            pending = trackInflightSegment(
+              key,
+              fetch(task.url, { signal: controller.signal, headers: { Accept: '*/*' } })
+                .then((res) => {
+                  if (!res.ok) throw new Error('HTTP ' + res.status);
+                  return res.arrayBuffer();
+                })
+                .finally(() => {
+                  const at = downloading.indexOf(entry);
+                  if (at >= 0) downloading.splice(at, 1);
+                })
+            );
+          } else {
+            // 等的是别人的下载：加一层超时，对方挂起时放弃等待（本片留到下一轮再取）
+            pending = Promise.race([
+              pending,
+              new Promise<ArrayBuffer>((_resolve, reject) => {
+                setTimeout(() => reject(new Error('等待在途分片超时')), INFLIGHT_WAIT_TIMEOUT_MS);
+              }),
+            ]);
+          }
+          const buffer = await pending;
           if (generation !== this.generation) return;
           const costMs = performance.now() - started;
           const result = await putCachedSegmentResilient(key, buffer, {
@@ -313,7 +431,12 @@ export class VideoPrefetcher {
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, worker));
+    try {
+      await Promise.all(Array.from({ length: concurrency }, worker));
+    } finally {
+      urgentHandlers.delete(handleUrgent);
+      this.abort.signal.removeEventListener('abort', abortActive);
+    }
     if (generation !== this.generation) return;
     this.setState({
       state: 'done',

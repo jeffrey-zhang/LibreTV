@@ -104,6 +104,13 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
 
           {/* 桌面 / 平板：完整导航 */}
           <nav className="hidden sm:flex items-center gap-1 ml-auto">
+            {/* 本机定制：聚合发现页是 public/ 下的静态页面，必须用原生 a（Link 会走客户端路由导致 404） */}
+            <a
+              href="/discover.html"
+              className="px-2.5 py-1.5 rounded-md text-sm transition-colors text-muted hover:text-content"
+            >
+              点播
+            </a>
             <HeaderLink href="/live" active={pathname === '/live'}>
               直播
             </HeaderLink>
@@ -152,6 +159,14 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
           >
             {/* 直播页顶栏有搜索框（<sm 隐藏）：这里补一个入口，进了直播页再搜频道 */}
             <div className="grid grid-cols-2 gap-1.5">
+              <a
+                href="/discover.html"
+                className="flex items-center gap-2 rounded-lg px-3 py-2.5 text-sm transition-colors text-muted hover:bg-hover hover:text-content"
+                onClick={closeMenu}
+              >
+                <Icon name="search" className="w-4 h-4 shrink-0" />
+                点播
+              </a>
               <MenuRow href="/live" active={pathname === '/live'} icon="bolt" onNavigate={closeMenu}>
                 直播
               </MenuRow>
