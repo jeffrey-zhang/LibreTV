@@ -328,3 +328,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+    print('\n提示：直播列表已更新，建议备份到私有仓库：')
+    print('  bash ~/Documents/libretv-source-data/sync.sh')

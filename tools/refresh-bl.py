@@ -76,3 +76,5 @@ for it in lst[:25]:
 out='/Users/jeffrey_zhang/Applications/LibreTV/public/bl-catalog.json'
 json.dump(lst, open(out,'w'), ensure_ascii=False, indent=1)
 print('written', out, len(lst))
+print('\n提示：榜单目录已更新，建议备份到私有仓库：')
+print('  bash ~/Documents/libretv-source-data/sync.sh')
