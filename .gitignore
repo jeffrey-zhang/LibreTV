@@ -27,3 +27,7 @@ deliverables/
 
 # 直播列表由 tools/refresh-live.py 生成，不随仓库分发
 public/live-curated.m3u
+
+# Python 字节码缓存
+__pycache__/
+*.pyc
