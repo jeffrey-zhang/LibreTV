@@ -54,6 +54,13 @@ const SPEC: ConfigSpec[] = [
   { group: '分片缓存', key: 'SERVER_CACHE_KEY_STRIP', fallback: '(内置签名参数表)', note: '缓存 key 需剥离的查询参数正则' },
   { group: '分片缓存', key: 'SERVER_SEGMENT_IDLE_TIMEOUT_MS', fallback: '30000', note: '分片下载「无进展」超时（毫秒）' },
 
+  // —— 服务端图片缓存（独立桶：独立目录 / 配额 / TTL） ——
+  { group: '图片缓存', key: 'SERVER_IMAGE_CACHE', fallback: '1', note: '=0 关闭服务端图片（封面）缓存' },
+  { group: '图片缓存', key: 'SERVER_IMAGE_CACHE_DIR', fallback: './.cache/images', note: '图片缓存目录（与分片分离）' },
+  { group: '图片缓存', key: 'SERVER_IMAGE_CACHE_MAX_BYTES', fallback: '536870912', note: '容量上限（字节，默认 512MB），超出按 LRU 淘汰到 90%' },
+  { group: '图片缓存', key: 'SERVER_IMAGE_CACHE_TTL_MS', fallback: '86400000', note: '条目 TTL（毫秒，默认 24h），0=永不过期' },
+  { group: '图片缓存', key: 'SERVER_IMAGE_MAX_ENTRY_BYTES', fallback: '1048576', note: '单张上限（字节，默认 1MB）' },
+
   // —— 预取 ——
   { group: '预取', key: 'SERVER_PREFETCH', fallback: '1', note: '=0 关闭后台预取' },
   { group: '预取', key: 'SERVER_PREFETCH_CONCURRENCY', fallback: '6', note: '并发分片数（1~12）' },

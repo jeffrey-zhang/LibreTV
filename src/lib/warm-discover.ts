@@ -1,6 +1,7 @@
 import { getLastUserActivityAt } from './aggregate';
 import { runPool } from './concurrency';
 import { aggregateListCached } from './aggregate-cache';
+import type { AggregateListOptions } from './aggregate-cache';
 import { CATEGORY_TREE, GROUP_BY_ID, LEAF_BY_ID } from './categories';
 import { getSources } from './source-store';
 
@@ -10,9 +11,9 @@ import { getSources } from './source-store';
  * 问题：发现页/TVBox 的列表缓存是**被动**的——第一次访问要等 7 个采集站里最慢的那个
  * （实测 1.6~2.7s），用户和电视端都得干等；缓存默认只有 90 秒，等热度上来它又过期了。
  *
- * 解法：服务启动后每 30 分钟（可配）在后台把 9 个一级分类的前 2 页（可配）重新拉一遍，
- * 写入缓存时用一个与预热间隔匹配的 TTL（默认 1800 秒，可配）。两次预热之间缓存始终有效，
- * 访问直接命中，`X-Cache: HIT`，耗时从秒级降到 <50ms。
+ * 解法：服务启动后每 30 分钟（可配）在后台把 `latest`（首屏默认视图）+ 9 个一级分类的
+ * 前 N 页（可配）重新拉一遍，写入缓存时用一个与预热间隔匹配的 TTL（默认 1800 秒，可配）。
+ * 两次预热之间缓存始终有效，访问直接命中，`X-Cache: HIT`，耗时从秒级降到 <50ms。
  *
  * 三条硬约束：
  * 1. **不能打满上游**：采集站有限流，预热按「分类」小并发（默认 2）串行翻页；
@@ -22,6 +23,18 @@ import { getSources } from './source-store';
  * 所有配置都是可选环境变量（见 `resolveWarmConfig`），默认值面向单进程家用部署。
  */
 
+/**
+ * 「首屏默认视图」的伪分类 id。
+ *
+ * 发现页默认停在「全部」，请求里不带 `cat`；`aggregate-cache` 的 normalizeOptions 把
+ * 缺省的 categoryId 折叠成字符串 `latest` 参与 key。所以预热首屏时必须把目标写成
+ * `latest`，再在调用 `aggregateListCached` 时**不传** categoryId —— 这样预热写入的 key
+ * 与用户首屏请求的 key 完全一致，预热才真的能命中。
+ *
+ * 注意它不是一个真实分类（不在 CATEGORY_TREE / LEAF_BY_ID 里），校验时必须单独放行。
+ */
+export const LATEST_CATEGORY_ID = 'latest';
+
 /** 预热间隔默认 30 分钟 */
 export const DEFAULT_WARM_INTERVAL_SECONDS = 1800;
 /** 预热写入的缓存 TTL 默认 30 分钟（与间隔一致，保证两次预热之间始终命中） */
@@ -30,7 +43,7 @@ export const DEFAULT_WARM_TTL_SECONDS = 1800;
 /**
  * 每个分类默认预热 1 页。
  *
- * 2 页 = 9 分类 × 2 页 ×（3 叶子 × 7 源）≈ 378 请求/轮，与用户请求抢带宽。
+ * 2 页 = 10 目标 × 2 页 ×（3 叶子 × 7 源）≈ 420 请求/轮，与用户请求抢带宽。
  * 1 页足够让「首页第一屏」命中热缓存，翻页本来就是低频操作，留给用户路径。
  */
 export const DEFAULT_WARM_PAGES = 1;
@@ -122,10 +135,13 @@ function envEnabled(raw: string | undefined): boolean {
 
 /**
  * 解析预热分类白名单。
- * 空 = 全部 9 个一级分类；未知 id 忽略并告警（配错不该让整轮预热停摆）。
+ *
+ * 空 = `latest`（首屏默认视图）+ 全部 9 个一级分类，共 10 个目标；
+ * 未知 id 忽略并告警（配错不该让整轮预热停摆）。
+ * `latest` 不是真实分类，需要单独放行，否则「首屏」这个最热的视图永远配不进来。
  */
 function resolveWarmCategories(raw: string | undefined): string[] {
-  const all = CATEGORY_TREE.map((group) => group.id);
+  const all = [LATEST_CATEGORY_ID, ...CATEGORY_TREE.map((group) => group.id)];
   const text = (raw ?? '').trim();
   if (!text) return all;
   const picked: string[] = [];
@@ -133,7 +149,7 @@ function resolveWarmCategories(raw: string | undefined): string[] {
   for (const part of text.split(',')) {
     const id = part.trim();
     if (!id || seen.has(id)) continue;
-    if (!GROUP_BY_ID.has(id) && !LEAF_BY_ID.has(id)) {
+    if (id !== LATEST_CATEGORY_ID && !GROUP_BY_ID.has(id) && !LEAF_BY_ID.has(id)) {
       console.warn(`[LibreTV] 预热分类「${id}」不存在，已忽略`);
       continue;
     }
@@ -433,11 +449,16 @@ export async function warmDiscoverCache(overrides: Partial<WarmConfig> = {}): Pr
     const tasks = config.categories.map((categoryId) => async (): Promise<void> => {
       for (let page = 1; page <= config.pages; page += 1) {
         try {
-          const result = await aggregateListCached(
-            sources,
-            { categoryId, page, background: true },
-            { noCache: true, ttlSeconds: config.ttlSeconds }
-          );
+          // `latest` 是首屏伪分类：必须不传 categoryId，key 才会折叠成 `latest`，
+          // 与发现页默认视图（请求里不带 cat）完全一致。
+          const options: AggregateListOptions =
+            categoryId === LATEST_CATEGORY_ID
+              ? { page, background: true }
+              : { categoryId, page, background: true };
+          const result = await aggregateListCached(sources, options, {
+            noCache: true,
+            ttlSeconds: config.ttlSeconds,
+          });
           // 按「真的拿到内容」判定成功：allSettled 下即使全部源超时也会 resolve，
           // 只看「没抛错」会把空结果计成成功，/api/status 的统计就失真了
           if (result.items.length > 0) run.lastSuccess += 1;

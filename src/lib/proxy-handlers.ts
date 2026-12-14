@@ -3,7 +3,8 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { checkLiveUrlAllowed, isValidProxyUrl } from '@/lib/ssrf';
 import { fetchWithSafeRedirects } from '@/lib/fetch-utils';
-import { getCachedSegment, isCacheableSegment, joinSegmentFetch, putCachedSegment } from '@/lib/segment-cache';
+import { getCachedSegment, joinSegmentFetch, kindOf, putCachedSegment } from '@/lib/segment-cache';
+import type { CacheKind } from '@/lib/segment-cache';
 import { getWarmPromise, noteSegmentPlayed, warmFromPlaylist } from '@/lib/segment-warmer';
 import { rewriteM3u8, LIVE_STREAM_BASE } from '@/lib/m3u8';
 
@@ -119,30 +120,32 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
   // 不再前置 isBlockedByDNS：fetchWithSafeRedirects 会对首跳和每一跳都做
   // checkUpstreamAllowed，重复一次 dns.lookup 没有收益。被拒绝时在下方映射回 403。
 
-  // 服务端分片缓存：浏览器、电视浏览器、走本站中转的 TVBox 共用同一份缓存。
+  // 服务端缓存（分片桶 / 图片桶）：浏览器、电视浏览器、走本站中转的 TVBox 共用同一份缓存。
   // 带 Range 的请求（拖动进度条）不参与，避免缓存半截内容。
   // 播放器请求某一片 → 告诉预取器播放位置，预取窗口跟着走。
   // 返回 true 表示这一片是当前播放头（续播时可能是 seg20 而非 seg0），由播放器即时回源。
   const isPlayheadSegment = noteSegmentPlayed(targetUrl);
 
-  if (!req.headers.get('range') && isCacheableSegment(targetUrl)) {
+  const cacheKind = kindOf(targetUrl);
+  if (!req.headers.get('range') && cacheKind) {
     const hit = await getCachedSegment(targetUrl);
-    if (hit) return segmentResponse(hit, 'HIT', targetUrl);
-    // 预取器正在下这一片：稍等它一会儿，别自己再下一遍（同一片下两遍会互相抢带宽）。
-    // 但最多只等 2.5 秒——hls.js 10 秒收不到数据就会取消重试，等太久反而变成
+    if (hit) return cachedResponse(hit, 'HIT', targetUrl, cacheKind);
+    // 预取器只服务分片：图片没有预取窗口，不需要等它。
+    // 等 warm 最多 2.5 秒——hls.js 10 秒收不到数据就会取消重试，等太久反而变成
     // 「等超时 → 取消 → 再等」的死循环。等不到就自己回源，边下边发。
     // 当前播放头片例外：它正卡着首帧，等 warm 只会把「采集站抖一下」放大成
     // 「先等 2.5s 再回源」，跳过等待立即拉；续播的首片同样受此保护。
-    const pendingWarm = isPlayheadSegment ? undefined : getWarmPromise(targetUrl);
+    const pendingWarm =
+      cacheKind === 'segment' && !isPlayheadSegment ? getWarmPromise(targetUrl) : undefined;
     if (pendingWarm) {
       await Promise.race([pendingWarm, new Promise((r) => setTimeout(r, 2500))]);
       const afterWarm = await getCachedSegment(targetUrl);
-      if (afterWarm) return segmentResponse(afterWarm, 'HIT', targetUrl);
+      if (afterWarm) return cachedResponse(afterWarm, 'HIT', targetUrl, cacheKind);
     }
     // 未命中：边下发边攒，攒够了再写缓存。
-    // 不能等整个分片下载完再回给播放器——慢源上单个分片要好几秒，
+    // 不能等整个响应下载完再回给播放器——慢源上单个分片要好几秒，
     // hls.js 10 秒收不到数据就会取消重试，表现为卡住。
-    const streamed = await streamAndCacheSegment(targetUrl);
+    const streamed = await streamAndCacheSegment(targetUrl, cacheKind);
     if (streamed) return streamed;
   }
 
@@ -264,13 +267,13 @@ const SINGLEFLIGHT_WAIT_MS = 2500;
  * 这里刻意不共享响应流——ReadableStream 只能有一个 reader，共享会导致第二个请求
  * 直接拿到 "stream is locked"，属于难查的故障，宁可等不到时各自回源。
  */
-async function streamAndCacheSegment(url: string): Promise<Response | null> {
+async function streamAndCacheSegment(url: string, kind: CacheKind): Promise<Response | null> {
   const slot = joinSegmentFetch(url);
   if (!slot.leader) {
-    // 已有同一分片在回源：等它攒完写盘（最多 2.5s，别让 hls.js 首字节超时），再查一次缓存。
+    // 已有同一资源在回源：等它攒完写盘（最多 2.5s，别让 hls.js 首字节超时），再查一次缓存。
     await Promise.race([slot.done, new Promise<void>((r) => setTimeout(r, SINGLEFLIGHT_WAIT_MS))]);
     const hit = await getCachedSegment(url);
-    return hit ? segmentResponse(hit, 'HIT', url) : null;
+    return hit ? cachedResponse(hit, 'HIT', url, kind) : null;
   }
 
   let response: Response;
@@ -315,7 +318,10 @@ async function streamAndCacheSegment(url: string): Promise<Response | null> {
         if (done) {
           clearIdle();
           out.close();
-          if (total > 0 && total <= MAX_TEE_BYTES) {
+          // 落盘前再确认一次「内容确实是这个桶该有的东西」：URL 以 .jpg 结尾不等于
+          // 响应体真是图片（采集站返回 HTML 错误页/防盗链提示页是常见现象），
+          // 否则会把一个错误页当封面缓存一整天。
+          if (total > 0 && total <= MAX_TEE_BYTES && responseMatchesKind(kind, response)) {
             // Buffer.concat(chunks, total) 直接按总长分配一次：不用先 map 复制每个 chunk，
             // 单分片内存峰值从「3 份」降到「2 份」（原缓冲 + 结果），见 R3。
             void putCachedSegment(url, Buffer.concat(chunks, total))
@@ -356,12 +362,7 @@ async function streamAndCacheSegment(url: string): Promise<Response | null> {
 
   return new NextResponse(body, {
     status: 200,
-    headers: {
-      'Content-Type': segmentContentType(url),
-      'Cache-Control': 'public, max-age=3600',
-      'Access-Control-Allow-Origin': '*',
-      'X-Cache': 'MISS',
-    },
+    headers: streamingHeaders(kind, url),
   });
 }
 
@@ -374,18 +375,62 @@ function segmentContentType(url: string): string {
   return 'video/mp2t';
 }
 
-/** 用缓存内容合成响应；X-Cache 便于排查到底命中没有 */
-function segmentResponse(data: Buffer, state: 'HIT' | 'MISS', url: string): NextResponse {
-  return new NextResponse(new Uint8Array(data), {
-    status: 200,
-    headers: {
-      'Content-Type': segmentContentType(url),
-      'Content-Length': String(data.byteLength),
-      'Cache-Control': 'public, max-age=3600',
-      'Access-Control-Allow-Origin': '*',
-      'X-Cache': state,
-    },
-  });
+/** 图片的 Content-Type：同样按扩展名给（缓存里没有保存原始响应头） */
+function imageContentType(url: string): string {
+  const path = url.toLowerCase().split(/[?#]/, 1)[0];
+  if (path.endsWith('.png')) return 'image/png';
+  if (path.endsWith('.webp')) return 'image/webp';
+  if (path.endsWith('.avif')) return 'image/avif';
+  if (path.endsWith('.gif')) return 'image/gif';
+  return 'image/jpeg';
+}
+
+/**
+ * 落盘前的第二道校验：URL 的扩展名只能说明「调用方以为这是图片」，
+ * 真正该信的是上游给的 content-type。只对图片桶生效——分片没有这个歧义，
+ * 且采集站的 ts/m4s 响应头经常不规范，加了反而会误伤缓存。
+ */
+function responseMatchesKind(kind: CacheKind, response: Response): boolean {
+  if (kind !== 'image') return true;
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  return contentType.startsWith('image/');
+}
+
+/** 未命中（边下发边攒）时的响应头：与命中路径保持同一套 Content-Type 与缓存语义 */
+function streamingHeaders(kind: CacheKind, url: string): Record<string, string> {
+  const isImage = kind === 'image';
+  const headers: Record<string, string> = {
+    'Content-Type': isImage ? imageContentType(url) : segmentContentType(url),
+    // 图片沿用浏览器侧 30 天长缓存（与直通路径一致）；分片仍保守 1 小时
+    'Cache-Control': isImage ? 'public, max-age=2592000' : 'public, max-age=3600',
+    'Access-Control-Allow-Origin': '*',
+    'X-Cache': 'MISS',
+  };
+  if (isImage) headers['X-Image-Cache'] = 'MISS';
+  return headers;
+}
+
+/**
+ * 用缓存内容合成响应。
+ * `X-Cache` 便于排查到底命中没有；图片额外给 `X-Image-Cache`（只有命中/未命中两种，
+ * 没有这个头就说明该请求根本没走图片缓存，例如无扩展名、关闭缓存或带 Range）。
+ */
+function cachedResponse(
+  data: Buffer,
+  state: 'HIT' | 'MISS',
+  url: string,
+  kind: CacheKind
+): NextResponse {
+  const isImage = kind === 'image';
+  const headers: Record<string, string> = {
+    'Content-Type': isImage ? imageContentType(url) : segmentContentType(url),
+    'Content-Length': String(data.byteLength),
+    'Cache-Control': isImage ? 'public, max-age=2592000' : 'public, max-age=3600',
+    'Access-Control-Allow-Origin': '*',
+    'X-Cache': state,
+  };
+  if (isImage) headers['X-Image-Cache'] = state;
+  return new NextResponse(new Uint8Array(data), { status: 200, headers });
 }
 /**
  * 直播流专用长连接代理（不复用 /api/proxy）：

@@ -25,6 +25,7 @@ import {
   DEFAULT_WARM_INTERVAL_SECONDS,
   DEFAULT_WARM_PAGES,
   DEFAULT_WARM_TTL_SECONDS,
+  LATEST_CATEGORY_ID,
   getWarmSchedulerStats,
   resolveWarmConfig,
   startDiscoverWarmScheduler,
@@ -101,7 +102,7 @@ afterEach(() => {
 });
 
 describe('配置解析', () => {
-  it('缺省值：30 分钟一轮、TTL 30 分钟、2 页、并发 2、延迟 10 秒、全部 9 个一级分类', () => {
+  it('缺省值：30 分钟一轮、TTL 30 分钟、1 页、并发 2、延迟 10 秒、latest + 全部 9 个一级分类', () => {
     const config = resolveWarmConfig({});
     expect(config.enabled).toBe(true);
     expect(config.intervalSeconds).toBe(DEFAULT_WARM_INTERVAL_SECONDS);
@@ -109,7 +110,9 @@ describe('配置解析', () => {
     expect(config.pages).toBe(DEFAULT_WARM_PAGES);
     expect(config.concurrency).toBe(DEFAULT_WARM_CONCURRENCY);
     expect(config.delaySeconds).toBe(DEFAULT_WARM_DELAY_SECONDS);
+    // latest 必须在最前面：它是发现页首屏默认视图，此前不在预热范围，首屏永远 MISS
     expect(config.categories).toEqual([
+      'latest',
       'movie',
       'tv',
       'variety',
@@ -120,6 +123,7 @@ describe('配置解析', () => {
       'bl',
       'other',
     ]);
+    expect(config.categories).toHaveLength(10);
   });
 
   it('非法/越界值 clamp 到合法区间', () => {
@@ -148,13 +152,23 @@ describe('配置解析', () => {
     expect(upper.concurrency).toBe(1);
   });
 
-  it('分类白名单：支持叶子、去重、未知 id 忽略；全未知时回落全部一级', () => {
+  it('分类白名单：支持叶子、去重、未知 id 忽略；全未知时回落默认（latest + 9 个一级）', () => {
     expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: 'movie, tv,movie, movie_action' }).categories).toEqual([
       'movie',
       'tv',
       'movie_action',
     ]);
-    expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: '不存在的分类' }).categories).toHaveLength(9);
+    expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: '不存在的分类' }).categories).toHaveLength(10);
+    expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: '不存在的分类' }).categories[0]).toBe('latest');
+  });
+
+  it('分类白名单接受 latest（首屏默认视图不是真实分类，必须单独放行）', () => {
+    expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: 'latest,movie' }).categories).toEqual([
+      'latest',
+      'movie',
+    ]);
+    // 只有 latest 也是合法配置
+    expect(resolveWarmConfig({ DISCOVER_WARM_CATEGORIES: 'latest' }).categories).toEqual(['latest']);
   });
 
   it('DISCOVER_WARM_ENABLED=0 / false / off 视为关闭', () => {
@@ -234,8 +248,50 @@ describe('预热执行', () => {
     expect(stats.lastFinishedAt).not.toBeNull();
   });
 
-  it('DISCOVER_WARM_TTL 覆盖传递到 aggregateListCached', async () => {
-    process.env.DISCOVER_WARM_TTL = '600';
+  it('预热 latest 时不传 categoryId（key 才会折叠成 latest，与首屏请求完全一致）', async () => {
+    process.env.DISCOVER_WARM_CATEGORIES = LATEST_CATEGORY_ID;
+
+    const stats = await warmDiscoverCache();
+
+    expect(mockAggregate).toHaveBeenCalledTimes(1);
+    const [, options, callOptions] = mockAggregate.mock.calls[0];
+    // 关键：不能出现 categoryId 字段（哪怕值是 'latest' 也不行——aggregate-cache 会把它
+    // 判成未知分类再折叠，虽然 key 一样，但语义上不该依赖那个兜底）
+    expect(options).not.toHaveProperty('categoryId');
+    expect(options?.page).toBe(1);
+    expect(options?.background).toBe(true);
+    expect(callOptions?.noCache).toBe(true);
+    expect(callOptions?.ttlSeconds).toBe(DEFAULT_WARM_TTL_SECONDS);
+    expect(stats.lastTotal).toBe(1);
+    expect(stats.lastSuccess).toBe(1);
+  });
+
+  it('默认配置一轮预热 10 个目标（latest + 9 个一级），lastTotal 为 10', async () => {
+    const stats = await warmDiscoverCache();
+
+    expect(mockAggregate).toHaveBeenCalledTimes(10);
+    expect(stats.lastTotal).toBe(10);
+    expect(stats.lastSuccess).toBe(10);
+    // 第一个目标是 latest，且不带 categoryId
+    expect(mockAggregate.mock.calls[0][1]).not.toHaveProperty('categoryId');
+    // 其余 9 个都带真实分类 id
+    const withCategory = mockAggregate.mock.calls
+      .slice(1)
+      .map(([, options]) => String(options?.categoryId));
+    expect(withCategory).toEqual([
+      'movie',
+      'tv',
+      'variety',
+      'anime',
+      'short',
+      'doc',
+      'sports',
+      'bl',
+      'other',
+    ]);
+  });
+
+  it('DISCOVER_WARM_TTL 覆盖传递到 aggregateListCached', async () => {    process.env.DISCOVER_WARM_TTL = '600';
     process.env.DISCOVER_WARM_CATEGORIES = 'movie';
     process.env.DISCOVER_WARM_PAGES = '1';
 

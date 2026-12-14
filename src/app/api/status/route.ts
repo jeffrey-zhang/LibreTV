@@ -50,11 +50,27 @@ export async function GET(req: Request) {
     defaultRecommendSource: getEnvRecommendSource() ?? null,
     // 部署者通过 DEFAULT_IMAGE_MODE 指定的封面图加载方式默认值（未配置时为 null）
     defaultImageMode: getEnvImageMode() ?? null,
-    // 服务端分片缓存用量：未授权时只给「开关 + 已用/上限」，不暴露缓存目录绝对路径
+    // 服务端缓存用量：未授权时只给「开关 + 已用/上限」，不暴露缓存目录绝对路径
     serverCache: await (async () => {
       const stats = await getServerCacheStats();
       if (authorized) return stats;
-      return { enabled: stats.enabled, files: stats.files, bytes: stats.bytes, maxBytes: stats.maxBytes, ttlMs: 0, dir: '' };
+      return {
+        enabled: stats.enabled,
+        files: stats.files,
+        bytes: stats.bytes,
+        maxBytes: stats.maxBytes,
+        ttlMs: 0,
+        dir: '',
+        // 图片桶用量（独立目录/配额/TTL）：同样只给数字，不给路径
+        images: {
+          enabled: stats.images.enabled,
+          files: stats.images.files,
+          bytes: stats.images.bytes,
+          maxBytes: stats.images.maxBytes,
+          ttlMs: 0,
+          dir: '',
+        },
+      };
     })(),
     // 服务端预取（加速器）状态
     serverWarm: authorized ? getWarmStats() : null,
