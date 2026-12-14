@@ -381,6 +381,13 @@ PASSWORD=your-password npm start     # 监听 8080
 | `SOURCES_ALLOW_PRIVATE` | 空 | 设为 `1` 时允许内网/回环采集站地址取数（自建 LAN CMS），默认仍走严格 SSRF 校验 |
 | `TVBOX_CLASS_LEAVES` | `1` | 设为 `0` 时 `ac=class` 只返回 9 个一级分类（电视端分类栏嫌长时用） |
 | `DISCOVER_CACHE_TTL` | `90`（秒） | 分类**内容**的服务端缓存时长，取值 0~3600；`0` 关闭缓存（响应头变 `no-store`）。发现页与 TVBox 共用同一份缓存，源集合变更会自动失效；发现页增删源后会自动带 `nocache=1` 重取，`?nocache=1` 也可手动强制刷新。配了 `PASSWORD` 且未开 `DISABLE_AUTH` 时，`/api/tvbox/cms` 的响应头是 `private` + `Vary: Cookie`（共享缓存不得跨客户端复用），免密部署为 `public` |
+| `DISCOVER_WARM_ENABLED` | `1` | 分类内容后台定时预热开关；`0` 关闭（`/api/status` 的 `discoverWarm.enabled` 同步为 false） |
+| `DISCOVER_WARM_INTERVAL` | `1800`（秒） | 预热间隔，clamp 300~86400。启动后延迟 `DISCOVER_WARM_DELAY` 秒开始首轮 |
+| `DISCOVER_WARM_TTL` | `1800`（秒） | 预热写入的缓存 TTL，clamp 60~3600，建议 ≥ 间隔；普通请求仍用 `DISCOVER_CACHE_TTL` |
+| `DISCOVER_WARM_PAGES` | `2` | 每个分类预热前几页，clamp 1~5 |
+| `DISCOVER_WARM_CONCURRENCY` | `2` | 同时预热的分类数，clamp 1~4；分类内串行翻页，避免触发上游限流 |
+| `DISCOVER_WARM_CATEGORIES` | 空 | 逗号分隔的分类 id 白名单（一级或叶子）；空 = 全部 9 个一级分类 |
+| `DISCOVER_WARM_DELAY` | `10`（秒） | 启动后延迟多少秒开始首轮预热，clamp 0~300，避免与启动抢资源 |
 
 > 客户端侧的「缓存下载并发」（2~6 路，默认 6）保存在浏览器设置里，不是环境变量，路径为「设置 → 偏好设置 → 播放与过滤」。
 

@@ -7,6 +7,7 @@ import { getEnvRecommendSource } from '@/lib/env-recommend-source';
 import { getEnvImageMode } from '@/lib/env-image-mode';
 import { getServerCacheStats } from '@/lib/segment-cache';
 import { getWarmStats } from '@/lib/segment-warmer';
+import { getWarmSchedulerStats } from '@/lib/warm-discover';
 
 export const runtime = 'nodejs';
 
@@ -45,6 +46,8 @@ export async function GET(req: Request) {
     serverCache: await getServerCacheStats(),
     // 服务端预取（加速器）状态
     serverWarm: getWarmStats(),
+    // 分类内容定时预热状态（上次预热时间/耗时/成功失败数/下次执行时间）
+    discoverWarm: getWarmSchedulerStats(),
     // TVBox 聚合接口地址（电视端只需在配置里加这一条）
     tvboxApi: `${clientOrigin(req)}/api/tvbox/cms`,
   });

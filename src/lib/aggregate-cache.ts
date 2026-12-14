@@ -84,11 +84,38 @@ interface CacheEntry {
   storedAt: number;
 }
 
+/** 内容缓存 + 在途请求表（挂全局，原因见下方注释） */
+interface CacheGlobals {
+  store: Map<string, CacheEntry>;
+  inFlight: Map<string, Promise<AggregateListResult>>;
+}
+
+/**
+ * 缓存表挂在 `globalThis` 上，而不是模块作用域。
+ *
+ * 为什么必须这样：Next 的 server 构建按「路由」分入口打包，`aggregate-cache` 会被
+ * 复制进多个入口的模块表（发现页路由、TVBox 路由、instrumentation 各一份）。
+ * 模块级 Map 因此是**多份互不相通的内存**——预热器写进去的内容，路由侧读不到，
+ * 实测表现为「预热成功但首次访问仍 MISS」。
+ * `globalThis` 是同一进程内所有 bundle 唯一共享的面，用 `Symbol.for` 取同一个键即可。
+ * 附带好处：dev 热重载不会把缓存清空（key 带源指纹，旧条目最多活一个 TTL）。
+ */
+const CACHE_GLOBALS_KEY = Symbol.for('libretv.aggregate-cache.v1');
+const cacheGlobals = (() => {
+  const root = globalThis as unknown as Record<symbol, CacheGlobals | undefined>;
+  let current = root[CACHE_GLOBALS_KEY];
+  if (!current) {
+    current = { store: new Map(), inFlight: new Map() };
+    root[CACHE_GLOBALS_KEY] = current;
+  }
+  return current;
+})();
+
 /** 内容缓存：key → 条目 */
-const store = new Map<string, CacheEntry>();
+const store = cacheGlobals.store;
 
 /** 在途请求表：同 key 并发只打一次上游 */
-const inFlight = new Map<string, Promise<AggregateListResult>>();
+const inFlight = cacheGlobals.inFlight;
 
 /**
  * 读取缓存 TTL（秒）。
@@ -104,6 +131,21 @@ export function resolveListCacheTtlSeconds(): number {
   if (!Number.isFinite(parsed)) return DEFAULT_CACHE_TTL_SECONDS;
   if (parsed <= 0) return 0;
   return Math.min(MAX_CACHE_TTL_SECONDS, parsed);
+}
+
+/**
+ * 解析「本次调用」生效的 TTL（秒）。
+ *
+ * 普通请求不传 `ttlSeconds`，仍走 `resolveListCacheTtlSeconds()`（默认 90 秒）；
+ * 预热器会显式传一个较长的 TTL（默认 1800 秒），让缓存活到下一次预热，
+ * 否则 30 分钟预热一次、缓存 90 秒过期，预热等于白做。
+ *
+ * 覆盖值 clamp 到 0~`MAX_CACHE_TTL_SECONDS`：`0` 表示本次不写缓存，
+ * 非法值（NaN / Infinity）视为没传，回落默认 TTL。
+ */
+export function resolveEffectiveTtlSeconds(override?: number): number {
+  if (override === undefined || !Number.isFinite(override)) return resolveListCacheTtlSeconds();
+  return Math.min(MAX_CACHE_TTL_SECONDS, Math.max(0, Math.trunc(override)));
 }
 
 /** 归一化入参：key 生成与回源必须用同一套归一化，否则 key 与实际内容会对不上 */
@@ -221,19 +263,21 @@ export function getAggregateListCacheStats(): { entries: number; inFlight: numbe
  *
  * @param sources 参与聚合的源（子集也行：子集有自己的 srcsHash，天然分桶）
  * @param options 业务参数（参与 key）
- * @param callOptions.noCache 为 true 时跳过读缓存但仍回写（`?nocache=1` 用）
+ * @param callOptions.noCache 为 true 时跳过读缓存但仍回写（`?nocache=1` 与预热器用）
+ * @param callOptions.ttlSeconds 单次覆盖写入 TTL（秒）；不传仍用 `DISCOVER_CACHE_TTL`。
+ *   只影响「写入」的过期时间，**不参与 key**——预热与普通请求共享同一条缓存。
  */
 export async function aggregateListCached(
   sources: SourceConfig[],
   options: AggregateListOptions = {},
-  callOptions: { noCache?: boolean } = {}
+  callOptions: { noCache?: boolean; ttlSeconds?: number } = {}
 ): Promise<AggregateListCachedResult> {
   const key = buildAggregateListCacheKey(sources, options);
-  const ttlSeconds = resolveListCacheTtlSeconds();
+  const ttlSeconds = resolveEffectiveTtlSeconds(callOptions.ttlSeconds);
   const ttlMs = ttlSeconds * 1000;
   const noCache = callOptions.noCache === true;
 
-  // 缓存关闭（DISCOVER_CACHE_TTL=0）：直接回源，不读不写也不进 in-flight 表
+  // 本次生效 TTL 为 0（DISCOVER_CACHE_TTL=0 或显式 ttlSeconds=0）：直接回源，不读不写也不进 in-flight 表
   if (ttlMs <= 0) {
     const value = await aggregateList(sources, options);
     return { ...value, cache: { status: 'MISS', ageSeconds: 0, ttlSeconds: 0, key } };

@@ -362,6 +362,81 @@ describe('DISCOVER_CACHE_TTL=0 关闭缓存', () => {
   });
 });
 
+describe('单次 TTL 覆盖（预热用）', () => {
+  it('传了 ttlSeconds 就用它，且不影响普通请求的默认 TTL', async () => {
+    const warm = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'movie', page: 1 },
+      { noCache: true, ttlSeconds: 1800 }
+    );
+    expect(warm.cache.ttlSeconds).toBe(1800);
+
+    // 30 分钟后仍在有效期内（默认 90 秒早就过期了）
+    nowMs += 1799_000;
+    const hit = await aggregateListCached(SOURCES, { categoryId: 'movie', page: 1 });
+    expect(hit.cache.status).toBe('HIT');
+    expect(hit.cache.ageSeconds).toBe(1799);
+    // 普通请求上报的仍是自己的默认 TTL，不会因为预热改全局
+    expect(hit.cache.ttlSeconds).toBe(DEFAULT_CACHE_TTL_SECONDS);
+    expect(resolveListCacheTtlSeconds()).toBe(DEFAULT_CACHE_TTL_SECONDS);
+  });
+
+  it('预热写入超过默认 TTL 后过期（1800 秒到点即失效）', async () => {
+    await aggregateListCached(SOURCES, { categoryId: 'movie' }, { noCache: true, ttlSeconds: 1800 });
+    nowMs += 1_801_000;
+    const expired = await aggregateListCached(SOURCES, { categoryId: 'movie' });
+    expect(expired.cache.status).toBe('MISS');
+    expect(mockAggregateList).toHaveBeenCalledTimes(2);
+  });
+
+  it('覆盖值 clamp 到 0~3600', async () => {
+    const capped = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'tv', page: 1 },
+      { ttlSeconds: 99999 }
+    );
+    expect(capped.cache.ttlSeconds).toBe(MAX_CACHE_TTL_SECONDS);
+    nowMs += 3_599_000;
+    expect((await aggregateListCached(SOURCES, { categoryId: 'tv', page: 1 })).cache.status).toBe(
+      'HIT'
+    );
+    nowMs += 2_000;
+    expect((await aggregateListCached(SOURCES, { categoryId: 'tv', page: 1 })).cache.status).toBe(
+      'MISS'
+    );
+
+    const negative = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'tv', page: 2 },
+      { ttlSeconds: -30 }
+    );
+    expect(negative.cache.ttlSeconds).toBe(0);
+    expect(getAggregateListCacheStats().entries).toBe(1); // 只有 tv 第 1 页那条
+  });
+
+  it('不传 ttlSeconds 时仍用 DISCOVER_CACHE_TTL', async () => {
+    process.env.DISCOVER_CACHE_TTL = '120';
+    const normal = await aggregateListCached(SOURCES, { categoryId: 'movie' });
+    expect(normal.cache.ttlSeconds).toBe(120);
+
+    const overridden = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'movie', page: 2 },
+      { ttlSeconds: 30 }
+    );
+    expect(overridden.cache.ttlSeconds).toBe(30);
+  });
+
+  it('非法覆盖值（NaN）视为没传，回落默认', async () => {
+    const result = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'movie' },
+      { ttlSeconds: Number.NaN }
+    );
+    expect(result.cache.ttlSeconds).toBe(DEFAULT_CACHE_TTL_SECONDS);
+  });
+});
+
 describe('容量保护', () => {
   it('条目超过上限后按 FIFO 淘汰最旧的', async () => {
     for (let page = 1; page <= MAX_CACHE_ENTRIES; page += 1) {
