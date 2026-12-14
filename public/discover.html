@@ -192,6 +192,10 @@
   /** 统一的 JSON 请求：非 2xx 时把接口的 error 文案抛出来，弹窗直接展示 */
   function api(url, options){
     var init = Object.assign({ credentials:'same-origin' }, options || {});
+    // 带 nocache=1 的请求必须真的绕开浏览器 HTTP 缓存：URL 里多一个参数并不足以
+    // 保证回源（同一 URL 的本地副本仍可能被复用），显式 cache:'no-store' 才是硬保证；
+    // 服务端那边再跳过它自己的内容缓存。
+    if (init.cache === undefined && String(url).indexOf('nocache=1') !== -1) init.cache = 'no-store';
     return fetch(url, init).then(function(res){
       return res.json().catch(function(){ return {}; }).then(function(body){
         if (!res.ok){
@@ -381,7 +385,15 @@
   });
 
   // ---------- 取数（唯一入口 /api/discover/list） ----------
-  function load(){
+  /**
+   * 拉一页列表。
+   *
+   * @param {boolean} [forceRefresh] 源集合刚变过（增删源）时传 true：请求追加
+   *   `nocache=1` 并禁掉浏览器缓存。为什么必须有它：全选源时请求 URL 里不带 `src`，
+   *   加/删源前后 URL 完全相同 → 浏览器直接拿 90 秒本地副本 → 用户以为「加源没生效」。
+   *   普通切分类/翻页**不要**传，保留 HTTP 缓存带来的收益。
+   */
+  function load(forceRefresh){
     if (state.loading) return Promise.resolve();
     state.loading = true;
     moreEl.style.display = 'none';
@@ -408,6 +420,9 @@
         query.set('src', picked.map(function(s){ return s.key; }).join(','));
       }
     }
+
+    // 源刚变过：服务端跳过内容缓存并回写，浏览器也不许用本地副本
+    if (forceRefresh) query.set('nocache', '1');
 
     setStatus('<span class="spin"></span>加载中…');
     return api('/api/discover/list?' + query.toString()).then(function(data){
@@ -522,7 +537,8 @@
       renderSourceDialog();
       if (reloadList){
         reset();
-        return load();
+        // 源增删后必须绕过缓存：全选源时请求 URL 不变，只有 nocache 能逼出一次真实回源
+        return load(true);
       }
       return undefined;
     }).catch(function(e){

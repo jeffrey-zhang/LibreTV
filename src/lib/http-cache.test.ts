@@ -1,17 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildCacheControl,
   buildCacheHeaders,
   computeEtag,
   etagMatches,
   jsonResponseWithCache,
+  resolveCacheVisibility,
 } from './http-cache';
 
 /**
  * HTTP 缓存头工具单测。
  *
- * 锁住：Cache-Control 的 TTL 映射（含 no-store 降级）、ETag 内容指纹、
- * If-None-Match 的各种写法（多值 / 弱校验 / 通配）、304 无 body。
+ * 锁住：Cache-Control 的 TTL 映射（含 no-store 降级）、public/private 可见性判定、
+ * ETag 内容指纹、If-None-Match 的各种写法（多值 / 弱校验 / 通配）、304 无 body。
  */
 
 describe('buildCacheControl', () => {
@@ -20,10 +21,17 @@ describe('buildCacheControl', () => {
     expect(buildCacheControl(1)).toBe('public, max-age=1, stale-while-revalidate=2');
   });
 
-  it('TTL <= 0 时退化为 no-store（缓存关闭）', () => {
+  it('visibility=private 时换成 private（口令保护的接口）', () => {
+    expect(buildCacheControl(90, 'private')).toBe(
+      'private, max-age=90, stale-while-revalidate=180'
+    );
+  });
+
+  it('TTL <= 0 时退化为 no-store（缓存关闭，可见性无意义）', () => {
     expect(buildCacheControl(0)).toBe('no-store');
     expect(buildCacheControl(-1)).toBe('no-store');
     expect(buildCacheControl(Number.NaN)).toBe('no-store');
+    expect(buildCacheControl(0, 'private')).toBe('no-store');
   });
 
   it('小数 TTL 取整', () => {
@@ -76,6 +84,8 @@ describe('buildCacheHeaders', () => {
     expect(headers['Cache-Control']).toBe('public, max-age=90, stale-while-revalidate=180');
     expect(headers['X-Cache']).toBe('MISS');
     expect(headers['X-Cache-Age']).toBeUndefined();
+    // 公开数据不需要 Vary
+    expect(headers.Vary).toBeUndefined();
   });
 
   it('HIT 带 X-Cache-Age', () => {
@@ -87,6 +97,56 @@ describe('buildCacheHeaders', () => {
   it('关闭缓存时 Cache-Control 为 no-store', () => {
     const headers = buildCacheHeaders({ ttlSeconds: 0, status: 'MISS' });
     expect(headers['Cache-Control']).toBe('no-store');
+  });
+
+  it('private 时自动补 Vary: Cookie（响应随凭据变化）', () => {
+    const headers = buildCacheHeaders({ ttlSeconds: 90, status: 'MISS', visibility: 'private' });
+    expect(headers['Cache-Control']).toBe('private, max-age=90, stale-while-revalidate=180');
+    expect(headers.Vary).toBe('Cookie');
+  });
+
+  it('可自定义 Vary', () => {
+    const headers = buildCacheHeaders({
+      ttlSeconds: 90,
+      status: 'MISS',
+      visibility: 'private',
+      vary: 'Cookie, Accept-Encoding',
+    });
+    expect(headers.Vary).toBe('Cookie, Accept-Encoding');
+  });
+});
+
+describe('resolveCacheVisibility', () => {
+  const saved = {
+    password: process.env.PASSWORD,
+    disabled: process.env.DISABLE_AUTH,
+  };
+
+  beforeEach(() => {
+    delete process.env.PASSWORD;
+    delete process.env.DISABLE_AUTH;
+  });
+
+  afterEach(() => {
+    if (saved.password === undefined) delete process.env.PASSWORD;
+    else process.env.PASSWORD = saved.password;
+    if (saved.disabled === undefined) delete process.env.DISABLE_AUTH;
+    else process.env.DISABLE_AUTH = saved.disabled;
+  });
+
+  it('裸部署（无口令）→ public，允许 CDN 缓存', () => {
+    expect(resolveCacheVisibility()).toBe('public');
+  });
+
+  it('配了口令且未关鉴权 → private，共享缓存不得复用', () => {
+    process.env.PASSWORD = 'secret';
+    expect(resolveCacheVisibility()).toBe('private');
+  });
+
+  it('DISABLE_AUTH=1（免密形态）→ public，即使残留 PASSWORD', () => {
+    process.env.PASSWORD = 'secret';
+    process.env.DISABLE_AUTH = '1';
+    expect(resolveCacheVisibility()).toBe('public');
   });
 });
 

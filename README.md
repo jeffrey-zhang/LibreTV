@@ -380,7 +380,7 @@ PASSWORD=your-password npm start     # 监听 8080
 | `SOURCES_LOCKED` | 空 | 设为 `1` 时源只读：写接口返回 403，发现页弹窗禁用增删。**公网部署建议开** |
 | `SOURCES_ALLOW_PRIVATE` | 空 | 设为 `1` 时允许内网/回环采集站地址取数（自建 LAN CMS），默认仍走严格 SSRF 校验 |
 | `TVBOX_CLASS_LEAVES` | `1` | 设为 `0` 时 `ac=class` 只返回 9 个一级分类（电视端分类栏嫌长时用） |
-| `DISCOVER_CACHE_TTL` | `90`（秒） | 分类**内容**的服务端缓存时长，取值 0~3600；`0` 关闭缓存（响应头变 `no-store`）。发现页与 TVBox 共用同一份缓存，源集合变更会自动失效，`?nocache=1` 可强制刷新 |
+| `DISCOVER_CACHE_TTL` | `90`（秒） | 分类**内容**的服务端缓存时长，取值 0~3600；`0` 关闭缓存（响应头变 `no-store`）。发现页与 TVBox 共用同一份缓存，源集合变更会自动失效；发现页增删源后会自动带 `nocache=1` 重取，`?nocache=1` 也可手动强制刷新。配了 `PASSWORD` 且未开 `DISABLE_AUTH` 时，`/api/tvbox/cms` 的响应头是 `private` + `Vary: Cookie`（共享缓存不得跨客户端复用），免密部署为 `public` |
 
 > 客户端侧的「缓存下载并发」（2~6 路，默认 6）保存在浏览器设置里，不是环境变量，路径为「设置 → 偏好设置 → 播放与过滤」。
 

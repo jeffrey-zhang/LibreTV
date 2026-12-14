@@ -104,6 +104,8 @@ beforeEach(async () => {
   delete process.env.TVBOX_CLASS_LEAVES;
   delete process.env.SOURCES_LOCKED;
   delete process.env.DISCOVER_CACHE_TTL;
+  delete process.env.PASSWORD;
+  delete process.env.DISABLE_AUTH;
   // 内容缓存是模块级单例：每个用例从干净状态起步
   resetAggregateListCacheForTest();
   resetSourceStoreForTest();
@@ -118,6 +120,8 @@ afterEach(async () => {
   delete process.env.TVBOX_TOKEN;
   delete process.env.TVBOX_CLASS_LEAVES;
   delete process.env.DISCOVER_CACHE_TTL;
+  delete process.env.PASSWORD;
+  delete process.env.DISABLE_AUTH;
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -336,5 +340,30 @@ describe('GET /api/tvbox/cms 内容缓存', () => {
     installFetchMock();
     const res = await GET(makeRequest('ac=class'));
     expect(res.headers.get('x-cache')).toBeNull();
+  });
+
+  it('配了口令且未关鉴权时用 private + Vary: Cookie（共享缓存不得跨客户端复用）', async () => {
+    process.env.PASSWORD = 'secret-pw';
+    delete process.env.TVBOX_TOKEN;
+    installFetchMock();
+    const res = await GET(
+      new Request('https://local.test/api/tvbox/cms?t=secret-pw&ac=list&t=movie&pg=1')
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe(
+      'private, max-age=90, stale-while-revalidate=180'
+    );
+    expect(res.headers.get('vary')).toBe('Cookie');
+  });
+
+  it('DISABLE_AUTH=1（免密形态）时仍是 public', async () => {
+    process.env.PASSWORD = 'secret-pw';
+    process.env.DISABLE_AUTH = '1';
+    installFetchMock();
+    const res = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    expect(res.headers.get('cache-control')).toBe(
+      'public, max-age=90, stale-while-revalidate=180'
+    );
+    expect(res.headers.get('vary')).toBeNull();
   });
 });

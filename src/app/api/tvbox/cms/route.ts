@@ -6,7 +6,7 @@ import {
   encodeAggregatedId,
 } from '@/lib/aggregate';
 import { aggregateListCached } from '@/lib/aggregate-cache';
-import { jsonResponseWithCache } from '@/lib/http-cache';
+import { jsonResponseWithCache, resolveCacheVisibility } from '@/lib/http-cache';
 import { getSources } from '@/lib/source-store';
 import { tvboxGuard, tvboxTokenQuery } from '@/lib/tvbox-auth';
 
@@ -194,6 +194,7 @@ export async function GET(req: Request) {
 
   // 缓存头：TVBox 用 OkHttp，默认不读 Cache-Control，加了无害；
   // 真正省时间的是服务端缓存（对它同样生效），ETag/304 则给支持条件请求的客户端分支用。
+  // 可见性跟部署形态走：配了口令 → private（共享缓存不得跨客户端复用），免密 → public。
   return jsonResponseWithCache(
     req,
     {
@@ -206,6 +207,11 @@ export async function GET(req: Request) {
       class: wd ? [] : classList(),
       list,
     },
-    { ttlSeconds: cache.ttlSeconds, status: cache.status, ageSeconds: cache.ageSeconds }
+    {
+      ttlSeconds: cache.ttlSeconds,
+      status: cache.status,
+      ageSeconds: cache.ageSeconds,
+      visibility: resolveCacheVisibility(),
+    }
   );
 }
