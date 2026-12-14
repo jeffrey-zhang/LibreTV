@@ -38,6 +38,8 @@
         padding:5px 13px;font-size:13px;cursor:pointer;transition:.15s;user-select:none}
   .chip:hover{background:var(--hover);color:var(--content)}
   .chip.on{background:rgba(0,184,230,.14);border-color:rgba(0,184,230,.55);color:var(--accent);font-weight:600}
+  .chip.ghost{background:transparent;border:1px dashed var(--line);color:var(--faint)}
+  .chip.ghost:hover{color:var(--accent);border-color:rgba(0,184,230,.5)}
   .chip .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--faint);margin-right:6px;vertical-align:1px}
   .chip.on .dot{background:var(--accent)}
   .status{font-size:12px;color:var(--faint);margin:4px 0 12px;min-height:18px}
@@ -60,6 +62,30 @@
   footer{text-align:center;color:#3d4d66;font-size:12px;padding:30px 0 10px}
   .spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:6px}
   @keyframes sp{to{transform:rotate(360deg)}}
+
+  /* —— 源管理弹窗（原生 dialog，无新依赖） —— */
+  dialog{border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--content);padding:0;width:min(560px,92vw)}
+  dialog::backdrop{background:rgba(0,0,0,.55)}
+  .dlg-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+  .dlg-head strong{font-size:14px}
+  .dlg-head .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer}
+  .dlg-body{padding:14px 16px 16px;display:flex;flex-direction:column;gap:10px}
+  .dlg-meta{font-size:12px;color:var(--faint);line-height:1.7}
+  .dlg-list{display:flex;flex-direction:column;gap:6px;max-height:38vh;overflow:auto}
+  .dlg-item{display:flex;align-items:center;gap:8px;background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:13px}
+  .dlg-item .nm{font-weight:600;white-space:nowrap}
+  .dlg-item .host{color:var(--faint);font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dlg-item .tag{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+  .dlg-item .tag.web{color:var(--accent);border-color:rgba(0,184,230,.5)}
+  .dlg-item .del{background:none;border:1px solid var(--line);color:var(--danger);border-radius:6px;font-size:11px;padding:2px 8px;cursor:pointer}
+  .dlg-item .del:disabled{opacity:.4;cursor:not-allowed}
+  .dlg-form{display:flex;gap:8px;flex-wrap:wrap}
+  .dlg-form input{flex:1;min-width:120px;background:var(--chip);border:1px solid var(--line);border-radius:8px;color:var(--content);padding:8px 10px;font-size:13px}
+  .dlg-form input:disabled{opacity:.5}
+  .dlg-form button{background:var(--accent);color:#08131f;border:0;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer}
+  .dlg-form button:disabled{opacity:.5;cursor:not-allowed}
+  .dlg-err{font-size:12px;color:var(--danger);min-height:16px}
+  .dlg-tip{font-size:11px;color:var(--faint);line-height:1.6}
 </style>
 </head>
 <body>
@@ -84,6 +110,7 @@
 <main>
   <div class="filters">
     <div class="frow" id="catRow"><span class="flabel">分类</span></div>
+    <div class="frow" id="subRow" style="display:none"><span class="flabel">细分</span></div>
     <div class="frow" id="timeRow"><span class="flabel">时间</span></div>
     <div class="frow" id="srcRow"><span class="flabel">片源</span></div>
   </div>
@@ -94,160 +121,204 @@
   <footer>数据来自本机聚合的公开采集站 · 点击海报直接播放</footer>
 </main>
 
+<!-- 片源管理：列表 / 添加 / 删除。源只有服务端一份，改完立即对所有端生效 -->
+<dialog id="srcDialog">
+  <div class="dlg-head">
+    <strong>片源管理</strong>
+    <button type="button" class="x" id="srcCloseBtn" title="关闭">×</button>
+  </div>
+  <div class="dlg-body">
+    <div class="dlg-meta" id="srcMeta"></div>
+    <div class="dlg-list" id="srcList"></div>
+    <div class="dlg-form">
+      <input id="srcName" placeholder="名称，如 我的源" maxlength="40" autocomplete="off">
+      <input id="srcUrl" placeholder="https://你的域名/api.php" autocomplete="off">
+      <button type="button" id="srcAddBtn">添加</button>
+    </div>
+    <div class="dlg-err" id="srcErr"></div>
+    <div class="dlg-tip">源地址填采集站的苹果 CMS 接口地址（一般是 https://你的域名/api.php，也可能带额外路径）。添加后写入服务端 data/sources.json，发现页、TVBox、搜索立即生效。</div>
+  </div>
+</dialog>
+
 <script>
+/*
+ * 发现页（薄客户端）。
+ *
+ * 这里**不再**有任何分类匹配、跨源合并、源地址硬编码：
+ *   分类 → GET /api/categories（唯一分类定义的运行时出口）
+ *   片源 → GET /api/sources（服务端唯一一份源配置）
+ *   内容 → GET /api/discover/list（内部只调 aggregateList，与 TVBox 同一条链路）
+ * 页面只负责渲染、翻页、源增删。改分类请改 src/lib/categories.ts。
+ */
 (function(){
   'use strict';
-  // 与服务端 .env 的 DEFAULT_SOURCES 保持一致
-  var SOURCES = [
-    { key:'env_0', name:'非凡', url:'https://api.ffzyapi.com/api.php/provide/vod' },
-    { key:'env_1', name:'金鹰', url:'https://jyzyapi.com/api.php/provide/vod' },
-    { key:'env_2', name:'光速', url:'https://api.guangsuapi.com/api.php/provide/vod' },
-    { key:'env_3', name:'360', url:'https://360zy.com/api.php/provide/vod' },
-    { key:'env_4', name:'红牛', url:'https://www.hongniuzy2.com/api.php/provide/vod' },
-    { key:'env_5', name:'魔都', url:'https://caiji.moduapi.cc/api.php/provide/vod' },
-    { key:'env_6', name:'量子', url:'https://lzzyapi.com/api.php/provide/vod' }
-  ];
-
-  var CATS = [
-    { id:'all',   name:'全部' },
-    { id:'us',    name:'美剧',   names:['欧美剧'] },
-    { id:'cn',    name:'国产剧', names:['国产剧','内地剧','大陆剧','华语剧'] },
-    { id:'kr',    name:'韩剧',   names:['韩国剧','韩剧'] },
-    { id:'jp',    name:'日剧',   names:['日本剧','日剧'] },
-    { id:'hktw',  name:'港台剧', names:['香港剧','港澳剧','台湾剧'] },
-    { id:'th',    name:'泰剧',   names:['泰国剧','泰剧'] },
-    { id:'mv',    name:'电影',   names:['动作片','喜剧片','爱情片','科幻片','恐怖片','剧情片','战争片','惊悚片','家庭片','家庭篇','古装片','历史片','悬疑片','犯罪片','灾难片','动画片','短片'] },
-    { id:'scifi', name:'科幻',   names:['科幻片','科幻电影','科幻剧','科幻'] },
-    { id:'show',  name:'综艺',   names:['大陆综艺','港台综艺','日韩综艺','欧美综艺'] },
-    { id:'anime', name:'动漫',   names:['国产动漫','日韩动漫','欧美动漫','港台动漫','海外动漫','动漫电影','中国动漫','日本动漫','动漫','动画片'] },
-    { id:'doc',   name:'纪录片', parents:['记录片','纪录片'] },
-    { id:'short', name:'短剧',   names:['短剧','古装仙侠','现代都市','穿越年代','言情总裁','重生民国'] },
-    { id:'bl',    name:'耽美',   catalog:'bl-catalog.json' }
-  ];
-  var TIMES = [
-    { id:'all', name:'全部', h:0 },
-    { id:'day', name:'今日更新', h:24 },
-    { id:'week', name:'近 7 天', h:168 },
-    { id:'month', name:'近 30 天', h:720 }
-  ];
-  // 目录型分类（耽美）是静态目录，按年份筛更有意义
-  var CATALOG_TIMES = [
-    { id:'all', name:'全部' },
-    { id:'y2026', name:'2026' },
-    { id:'y2025', name:'2025' },
-    { id:'y2024', name:'2024' },
-    { id:'y2023', name:'2023' },
-    { id:'yolder', name:'更早' }
-  ];
 
   var state = {
-    cat: 'all', time: 'all', page: 1, loading: false, done: false,
-    enabled: { env_0:true, env_1:true, env_2:true, env_3:true, env_4:true, env_5:true, env_6:true },
-    items: [], seen: {}, catCache: {}
+    cat: 'all',          // 'all' | 一级 id | 二级 id
+    time: 'all',         // 时间档 id（普通分类）或年份档 id（目录型分类）
+    page: 1, loading: false, done: false,
+    items: [], seen: {},
+    groups: [], times: [], catalogTimes: [], legacy: {},
+    sources: [], enabled: {},
+    origin: 'env', writable: true, limit: 20,
+    ready: false
   };
 
   var $ = function(id){ return document.getElementById(id); };
   var grid = $('grid'), statusEl = $('status'), emptyEl = $('empty'), moreEl = $('more');
 
-  function proxy(url){ return '/api/proxy?url=' + encodeURIComponent(url); }
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function normTitle(s){ return String(s||'').replace(/[\s·:：\-—_.,，。!！?？()（）\[\]【】]/g,'').toLowerCase(); }
-  // 同一部剧在不同来源里的名字常有细微差别（空格、标点、年份后缀、版本标记、季数写法）。
-  // mergeKey 把这些差别抹平，用来判断两张卡片是不是同一部剧。
-  var CN_NUM = { '一':'1','二':'2','三':'3','四':'4','五':'5','六':'6','七':'7','八':'8','九':'9','十':'10','十一':'11','十二':'12' };
-  function mergeKey(name){
-    var s = String(name||'').toLowerCase().replace(/（/g,'(').replace(/）/g,')');
-    // 清晰度、版本标记：[HD]、(1080p)、HD中字、TC、TS、4K、超清、高清、蓝光
-    s = s.replace(/[(\[][^)\]]*(?:1080p|720p|hd|中字|tc|ts|4k|超清|高清|蓝光)[^)\]]*[)\]]/g,'');
-    // 季数写法统一：第二季 / 第2季 -> 第2季
-    s = s.replace(/第\s*([一二三四五六七八九十]+)\s*季/g,function(m,n){ return '第'+(CN_NUM[n]||n)+'季'; });
-    s = s.replace(/第\s*(\d+)\s*季/g,'第$1季');
-    // 版本前缀 / 后缀：动态漫画·xxx、xxx动态漫画、xxx日语版 / 国语版 / 粤语版
-    s = s.replace(/^动态漫画[·:：\-]?/,'').replace(/(动态漫画|日语版|国语版|粤语版|日语吹替版|吹替版|配音版)$/,'');
-    // 片名末尾的年份：傲慢与偏见2026 与 傲慢与偏见 是同一部
-    s = s.replace(/(?:19|20)\d{2}年?$/,'');
-    return s.replace(/[\s·:：\-—_.,，。!！?？()（）\[\]【】"“”'‘’]/g,'');
-  }
-  // 选中的分类、时间、片源和已加载页数存在浏览器里：
-  // 从播放页点「回到发现页」回来时，恢复到离开时的位置
-  var SS_KEY = 'ltvx-discover-state';
-  function saveState(){
-    try { sessionStorage.setItem(SS_KEY, JSON.stringify({ cat: state.cat, time: state.time, enabled: state.enabled, page: state.page })); } catch(e) {}
+  function proxy(url){ return '/api/proxy?url=' + encodeURIComponent(url); }
+  function hostOf(url){
+    try { return new URL(url).host; } catch (e) { return String(url||''); }
   }
 
-  // 通过本站代理请求采集站接口（同源，规避 CORS）
-  function apiGet(url){
-    return fetch(proxy(url), { credentials:'same-origin' }).then(function(r){
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.text();
-    }).then(function(t){ return JSON.parse(t); });
-  }
-
-  function getClasses(src){
-    if (state.catCache[src.key]) return Promise.resolve(state.catCache[src.key]);
-    return apiGet(src.url + '?ac=list').then(function(d){
-      var cls = (d && d['class']) || [];
-      state.catCache[src.key] = cls;
-      return cls;
-    }).catch(function(){ return []; });
-  }
-
-  // 找到某个分类在某个源里对应的 type_id 列表
-  function typeIdsFor(cls, cat){
-    var ids = [];
-    // 子分类（如 欧美剧 / 动作片）优先：多数源的父分类是空壳
-    if (cat.names) {
-      cls.forEach(function(c){
-        if (cat.names.indexOf(c.type_name) >= 0 && ids.indexOf(c.type_id) < 0) ids.push(c.type_id);
+  /** 统一的 JSON 请求：非 2xx 时把接口的 error 文案抛出来，弹窗直接展示 */
+  function api(url, options){
+    var init = Object.assign({ credentials:'same-origin' }, options || {});
+    return fetch(url, init).then(function(res){
+      return res.json().catch(function(){ return {}; }).then(function(body){
+        if (!res.ok){
+          var err = new Error((body && body.error) || ('HTTP ' + res.status));
+          err.status = res.status;
+          throw err;
+        }
+        return body;
       });
-    }
-    if (!ids.length && cat.parents) {
-      cls.forEach(function(c){
-        if (cat.parents.indexOf(c.type_name) >= 0 && ids.indexOf(c.type_id) < 0) ids.push(c.type_id);
-      });
-    }
-    return ids;
+    });
   }
 
+  function setStatus(html){ statusEl.innerHTML = html; }
+
+  // ---------- 分类索引 ----------
+  function groupOf(id){
+    for (var i = 0; i < state.groups.length; i += 1) if (state.groups[i].id === id) return state.groups[i];
+    return null;
+  }
+  function leafOf(id){
+    for (var i = 0; i < state.groups.length; i += 1){
+      var g = state.groups[i];
+      for (var j = 0; j < g.children.length; j += 1){
+        if (g.children[j].id === id) return { group: g, leaf: g.children[j] };
+      }
+    }
+    return null;
+  }
+  function currentGroup(){
+    if (state.cat === 'all') return null;
+    var g = groupOf(state.cat);
+    if (g) return g;
+    var hit = leafOf(state.cat);
+    return hit ? hit.group : null;
+  }
+  function currentLeaf(){
+    var hit = leafOf(state.cat);
+    return hit ? hit.leaf : null;
+  }
+  /** 目录型分类（耽美）：内容来自静态目录，与片源无关，时间档换成「年份」 */
+  function isCatalog(){
+    var leaf = currentLeaf();
+    if (leaf) return !!leaf.catalog;
+    // 一级分类：只要它下面有目录型叶子就按目录型处理
+    // （耽美组只有一个 hidden 的「精选」叶子，点一级「耽美」时也必须走年份档）
+    var group = currentGroup();
+    if (!group) return false;
+    return group.children.some(function(c){ return !!c.catalog; });
+  }
+
+  function addChip(row, label, on, onclick){
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip' + (on ? ' on' : '');
+    b.textContent = label;
+    b.onclick = onclick;
+    row.appendChild(b);
+    return b;
+  }
+
+  function pickedSources(){
+    return state.sources.filter(function(s){ return state.enabled[s.key]; });
+  }
+
+  // ---------- 渲染筛选行 ----------
   function renderFilters(){
-    var catRow = $('catRow'), timeRowEl = $('timeRow'), srcRowEl = $('srcRow');
+    var catRow = $('catRow'), subRow = $('subRow'), timeRow = $('timeRow'), srcRow = $('srcRow');
     catRow.innerHTML = '<span class="flabel">分类</span>';
-    timeRowEl.innerHTML = '<span class="flabel">时间</span>';
-    srcRowEl.innerHTML = '<span class="flabel">片源</span>';
-    var cat = CATS.filter(function(c){ return c.id === state.cat; })[0];
-    // 目录型分类（耽美）是预生成的静态目录，与具体片源无关，隐藏「片源」行
-    var isCatalog = !!(cat && cat.catalog);
-    timeRowEl.style.display = 'flex';
-    srcRowEl.style.display = isCatalog ? 'none' : 'flex';
-    CATS.forEach(function(c){
-      var b = document.createElement('button');
-      b.className = 'chip' + (state.cat === c.id ? ' on' : '');
-      b.textContent = c.name;
-      b.onclick = function(){ if (state.cat !== c.id){ state.cat = c.id; state.time = 'all'; reset(); renderFilters(); load(); } };
-      catRow.appendChild(b);
+    subRow.innerHTML = '<span class="flabel">细分</span>';
+    timeRow.innerHTML = '<span class="flabel">时间</span>';
+    srcRow.innerHTML = '<span class="flabel">片源</span>';
+
+    // 一级分类：「全部」+ 9 个一级
+    addChip(catRow, '全部', state.cat === 'all', function(){ selectCat('all'); });
+    state.groups.forEach(function(g){
+      var group = currentGroup();
+      addChip(catRow, g.name, !!(group && group.id === g.id), function(){ selectCat(g.id); });
     });
-    var timeRow = timeRowEl;
-    var timeList = isCatalog ? CATALOG_TIMES : TIMES;
-    if (!timeList.some(function(t){ return t.id === state.time; })) state.time = 'all';
+
+    // 二级分类：选中某个一级时才出现（hidden 的叶子不显示，例如「耽美·精选」）
+    var active = currentGroup();
+    if (active){
+      subRow.style.display = 'flex';
+      addChip(subRow, '全部', state.cat === active.id, function(){ selectCat(active.id); });
+      active.children.filter(function(c){ return !c.hidden; }).forEach(function(c){
+        addChip(subRow, c.name, state.cat === c.id, function(){ selectCat(c.id); });
+      });
+    } else {
+      subRow.style.display = 'none';
+    }
+
+    // 时间档：目录型分类按年份筛，普通分类按「最近 N 小时」
+    var catalog = isCatalog();
+    var timeList = catalog ? state.catalogTimes : state.times;
+    var known = timeList.some(function(t){ return t.id === state.time; });
+    if (!known) state.time = 'all';
     timeList.forEach(function(t){
-      var b = document.createElement('button');
-      b.className = 'chip' + (state.time === t.id ? ' on' : '');
-      b.textContent = t.name;
-      b.onclick = function(){ if (state.time !== t.id){ state.time = t.id; reset(); renderFilters(); load(); } };
-      timeRow.appendChild(b);
+      addChip(timeRow, t.name, state.time === t.id, function(){
+        if (state.time === t.id) return;
+        state.time = t.id; reset(); renderFilters(); load();
+      });
     });
-    var srcRow = srcRowEl;
-    SOURCES.forEach(function(s){
-      var b = document.createElement('button');
-      b.className = 'chip' + (state.enabled[s.key] ? ' on' : '');
-      b.innerHTML = '<span class="dot"></span>' + esc(s.name);
-      b.onclick = function(){
-        state.enabled[s.key] = !state.enabled[s.key];
-        reset(); renderFilters(); load();
-      };
-      srcRow.appendChild(b);
-    });
+
+    // 片源行：目录型分类不依赖片源，隐藏整行
+    srcRow.style.display = catalog ? 'none' : 'flex';
+    if (!catalog){
+      if (state.sources.length === 0){
+        var hint = document.createElement('span');
+        hint.className = 'status';
+        hint.style.margin = '0';
+        hint.textContent = '服务端未配置点播源，请点右侧「＋ 管理源」添加';
+        srcRow.appendChild(hint);
+      }
+      state.sources.forEach(function(s){
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip' + (state.enabled[s.key] ? ' on' : '');
+        b.innerHTML = '<span class="dot"></span>' + esc(s.name);
+        b.title = s.url;
+        b.onclick = function(){
+          state.enabled[s.key] = !state.enabled[s.key];
+          reset(); renderFilters(); load();
+        };
+        srcRow.appendChild(b);
+      });
+      var manage = document.createElement('button');
+      manage.type = 'button';
+      manage.className = 'chip ghost';
+      manage.textContent = '＋ 管理源';
+      manage.onclick = openSourceDialog;
+      srcRow.appendChild(manage);
+    }
+  }
+
+  function selectCat(id){
+    if (state.cat === id) return;
+    state.cat = id;
+    state.time = 'all';
+    reset();
+    renderFilters();
+    load();
   }
 
   function reset(){
@@ -255,17 +326,19 @@
     grid.innerHTML = ''; emptyEl.style.display = 'none'; moreEl.style.display = 'none';
   }
 
+  // ---------- 卡片 ----------
   function cardHtml(it){
     var pic = it.pic ? proxy(it.pic) : '';
-    var score = it.score && it.score !== '0.0' && it.score !== '0' ? '<span class="score">' + esc(it.score) + '</span>' : '';
     var badge = it.year ? '<span class="badge">' + esc(it.year) + '</span>' : '';
     var poster = pic
-      ? '<img src="' + esc(pic) + '" alt="" onerror="this.style.display=\'none\'">'
+      ? '<img src="' + esc(pic) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
       : '';
+    var srcLabel = it.srcName || it.srcKey || '';
+    if (it.nsrc > 1) srcLabel += ' 等 ' + it.nsrc + ' 个源';
     return '<div class="card" data-i="' + it.idx + '">' +
-      '<div class="poster">' + poster + '<div class="ph">' + esc((it.name||'?').slice(0,1)) + '</div>' + badge + score + '</div>' +
+      '<div class="poster">' + poster + '<div class="ph">' + esc((it.name||'?').slice(0,1)) + '</div>' + badge + '</div>' +
       '<div class="meta"><div class="title">' + esc(it.name) + '</div>' +
-      '<div class="sub"><span class="src">' + esc(it.srcName) + (it.nsrc > 1 ? ' 等 ' + it.nsrc + ' 个源' : '') + '</span><span>' + esc(it.remarks || '') + '</span></div></div></div>';
+      '<div class="sub"><span class="src">' + esc(srcLabel) + '</span><span>' + esc(it.remarks || '') + '</span></div></div></div>';
   }
 
   function renderAppend(items){
@@ -285,191 +358,247 @@
     if (!card) return;
     var it = state.items[Number(card.getAttribute('data-i'))];
     if (!it) return;
-    if (it.douban) {
-      // 豆瓣推荐：跳到站内搜索，聚合各采集源
-      location.href = '/?s=' + encodeURIComponent(it.name);
-      return;
-    }
     var q = new URLSearchParams();
-    q.set('source', it.srcKey);
-    q.set('sourceUrl', it.srcUrl);
-    q.set('id', it.vodId);
-    q.set('title', it.name);
+    q.set('source', it.srcKey || '');
+    q.set('sourceUrl', it.srcUrl || '');
+    q.set('id', it.vodId || '');
+    q.set('title', it.name || '');
     location.href = '/watch?' + q.toString();
   });
 
-  function setStatus(html){ statusEl.innerHTML = html; }
-
-  // ---------- 采集站聚合 ----------
-  function loadCms(){
-    var cat = CATS.filter(function(c){ return c.id === state.cat; })[0];
-    var time = TIMES.filter(function(t){ return t.id === state.time; })[0];
-    var picked = SOURCES.filter(function(s){ return state.enabled[s.key]; });
-    if (!picked.length){ setStatus('请至少选择一个片源'); return Promise.resolve(); }
-
-    setStatus('<span class="spin"></span>聚合中…');
-
-    function toItem(v, src){
-      return {
-        vodId: String(v.vod_id || ''),
-        name: v.vod_name || '',
-        pic: v.vod_pic || '',
-        remarks: v.vod_remarks || '',
-        year: v.vod_year || '',
-        score: v.vod_score || '',
-        time: v.vod_time || '',
-        srcKey: src.key, srcName: src.name, srcUrl: src.url
-      };
-    }
-    var jobs = picked.map(function(src){
-      // 「全部」：不指定分类，直接取各源最新更新流（跨源合并后按更新时间排序）
-      if (cat.id === 'all') {
-        var u = src.url + '?ac=videolist&pg=' + state.page + (time.h ? '&h=' + time.h : '');
-        return apiGet(u).then(function(d){
-          return ((d && d.list) || []).map(function(v){ return toItem(v, src); });
-        }).catch(function(){ return []; });
-      }
-      return getClasses(src).then(function(cls){
-        var ids = typeIdsFor(cls, cat);
-        if (!ids.length) return [];
-        // 每页每源取 2 个分类 id；分页时向后轮转，翻页能看到不同子分类
-        var win = 2, start = ((state.page - 1) * win) % ids.length;
-        var pickedIds = ids.slice(start, start + win);
-        if (!pickedIds.length) pickedIds = ids.slice(0, win);
-        var tasks = pickedIds.map(function(tid){
-          var u = src.url + '?ac=videolist&t=' + tid + '&pg=' + state.page + (time.h ? '&h=' + time.h : '');
-          return apiGet(u).then(function(d){
-            return ((d && d.list) || []).map(function(v){ return toItem(v, src); });
-          }).catch(function(){ return []; });
-        });
-        return Promise.all(tasks).then(function(arrs){ return [].concat.apply([], arrs); });
-      }).catch(function(){ return []; });
-    });
-
-    return Promise.all(jobs).then(function(arrs){
-      var all = [].concat.apply([], arrs);
-      // 去重（同名保留信息更全的一条）
-      // 同名（含写法略有差异）的不同来源合并成一张卡片：
-      // 来源按速度从快到慢排列，优先保留排在前面、且有封面的那一条；
-      // nsrc 记录这部剧在几个来源里能找到，卡片上显示「等 N 个源」
-      var byKey = {}, cnt = {};
-      all.forEach(function(it){
-        var k = mergeKey(it.name);
-        if (!k) return;
-        cnt[k] = (cnt[k] || 0) + 1;
-        var prev = byKey[k];
-        if (!prev) { byKey[k] = it; return; }
-        if (!prev.pic && it.pic) { byKey[k] = it; }
-      });
-      var list = Object.keys(byKey).map(function(k){ var it = byKey[k]; it.nsrc = cnt[k]; return it; });
-      list.sort(function(a,b){ return String(b.time).localeCompare(String(a.time)); });
-      // 跨页去重
-      var fresh = list.filter(function(it){
-        var k = mergeKey(it.name);
-        if (state.seen[k]) return false;
-        state.seen[k] = 1; return true;
-      });
-      renderAppend(fresh);
-      var total = state.items.length;
-      setStatus(total ? ('共 ' + total + ' 部 · 点击海报直接播放') : '没有找到内容，换个分类或时间试试');
-      if (total === 0) { emptyEl.style.display = 'block'; emptyEl.textContent = '这个分类下暂时没有内容'; }
-      if (fresh.length < 6) state.done = true;
-      moreEl.style.display = state.done ? 'none' : 'flex';
-      return fresh.length;
-    }).catch(function(e){
-      setStatus('加载失败：' + e.message);
-    });
-  }
-
-  // ---------- 豆瓣推荐（耽美等特殊分类） ----------
-  var DOUBAN_TAGS = { bl: ['同性'] };
-  function loadDouban(cat){
-    setStatus('<span class="spin"></span>拉取豆瓣推荐…');
-    var tags = DOUBAN_TAGS[cat.id] || ['热门'];
-    var jobs = [];
-    tags.forEach(function(tag){
-      ['movie','tv'].forEach(function(ty){
-        var u = '/api/douban?type=' + ty + '&tag=' + encodeURIComponent(tag) + '&pageSize=30&pageStart=' + ((state.page-1)*30);
-        jobs.push(fetch(u, { credentials:'same-origin' }).then(function(r){ return r.json(); }).then(function(d){
-          return (d.items || []).map(function(x){
-            return { vodId:x.id, name:x.title, pic:x.cover, remarks:'', year:'', score:x.rating || '',
-                     time:'', srcKey:'', srcName:'豆瓣', srcUrl:'', douban:true };
-          });
-        }).catch(function(){ return []; }));
-      });
-    });
-    return Promise.all(jobs).then(function(arrs){
-      var all = [].concat.apply([], arrs);
-      var byKey = {}; all.forEach(function(it){ var k = normTitle(it.name); if(k && !byKey[k]) byKey[k]=it; });
-      var list = Object.keys(byKey).map(function(k){ return byKey[k]; });
-      list.sort(function(a,b){ return (parseFloat(b.score)||0) - (parseFloat(a.score)||0); });
-      var fresh = list.filter(function(it){ var k=normTitle(it.name); if(state.seen[k]) return false; state.seen[k]=1; return true; });
-      renderAppend(fresh);
-      var total = state.items.length;
-      setStatus(total ? ('豆瓣推荐 ' + total + ' 部 · 点击去聚合源搜索播放') : '豆瓣暂无数据');
-      if (fresh.length < 10) state.done = true;
-      moreEl.style.display = state.done ? 'none' : 'flex';
-    }).catch(function(e){ setStatus('豆瓣加载失败：' + e.message); });
-  }
-
-  // ---------- 静态目录型分类（耽美） ----------
-  var catalogCache = {};
-  function loadCatalog(cat){
-    setStatus('<span class="spin"></span>加载中…');
-    var p = catalogCache[cat.catalog]
-      ? Promise.resolve(catalogCache[cat.catalog])
-      : fetch('/' + cat.catalog, { credentials: 'same-origin' }).then(function(r){
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.json();
-        }).then(function(list){
-          catalogCache[cat.catalog] = list;
-          return list;
-        });
-    return p.then(function(list){
-      var time = CATALOG_TIMES.filter(function(t){ return t.id === state.time; })[0] || { id:'all' };
-      var rows = (list || []).filter(function(it){
-        if (time.id === 'all') return true;
-        var y = parseInt(it.year, 10);
-        if (!Number.isFinite(y)) return false;
-        if (time.id === 'yolder') return y <= 2022;
-        return y === parseInt(time.id.slice(1), 10);
-      });
-      rows.sort(function(a,b){ return String(b.time).localeCompare(String(a.time)); });
-      var fresh = rows.filter(function(it){
-        var k = normTitle(it.name);
-        if (!k || state.seen[k]) return false;
-        state.seen[k] = 1; return true;
-      });
-      renderAppend(fresh);
-      var total = state.items.length;
-      if (total) {
-        setStatus('共 ' + total + ' 部 · 点击海报直接播放');
-      } else {
-        setStatus('');
-        emptyEl.style.display = 'block';
-        emptyEl.textContent = time.id !== 'all'
-          ? ('这个年份下没有耽美资源，切回「全部」看看')
-          : '目录为空，可执行 tools/refresh-bl.py 重新生成';
-      }
-      state.done = true;   // 静态目录一次加载完，不需要翻页
-      moreEl.style.display = 'none';
-    }).catch(function(e){
-      setStatus('加载失败：' + e.message);
-    });
-  }
-
+  // ---------- 取数（唯一入口 /api/discover/list） ----------
   function load(){
     if (state.loading) return Promise.resolve();
     state.loading = true;
     moreEl.style.display = 'none';
-    var cat = CATS.filter(function(c){ return c.id === state.cat; })[0];
-    var p = cat && cat.catalog ? loadCatalog(cat) : loadCms();
-    var done = function(){ state.loading = false; saveState(); };
-    return Promise.resolve(p).then(done, done);
+
+    var query = new URLSearchParams();
+    if (state.cat !== 'all') query.set('cat', state.cat);
+    query.set('pg', String(state.page));
+
+    if (isCatalog()){
+      if (state.time !== 'all') query.set('year', state.time);
+    } else {
+      var time = null;
+      for (var i = 0; i < state.times.length; i += 1) if (state.times[i].id === state.time) time = state.times[i];
+      if (time && time.h) query.set('h', String(time.h));
+      var picked = pickedSources();
+      if (picked.length === 0){
+        state.loading = false;
+        setStatus(state.sources.length === 0
+          ? '服务端未配置点播源，请点上方「＋ 管理源」添加'
+          : '请至少选择一个片源');
+        return Promise.resolve();
+      }
+      if (picked.length !== state.sources.length){
+        query.set('src', picked.map(function(s){ return s.key; }).join(','));
+      }
+    }
+
+    setStatus('<span class="spin"></span>加载中…');
+    return api('/api/discover/list?' + query.toString()).then(function(data){
+      var items = data.items || [];
+      var fresh = items.filter(function(it){
+        var key = normTitle(it.name) || (it.srcKey + '-' + it.vodId);
+        if (state.seen[key]) return false;
+        state.seen[key] = 1;
+        return true;
+      });
+      renderAppend(fresh);
+
+      var total = state.items.length;
+      if (total > 0){
+        setStatus('共 ' + total + ' 部 · 点击海报直接播放');
+      } else {
+        setStatus('');
+        emptyEl.style.display = 'block';
+        emptyEl.textContent = data.hint || (isCatalog()
+          ? (state.time !== 'all' ? '这个年份下没有内容，切回「全部」看看' : '目录为空，可执行 tools/refresh-bl.py 重新生成')
+          : '这个分类下暂时没有内容');
+      }
+
+      var pageCount = Math.max(1, parseInt(data.pageCount, 10) || 1);
+      // 一页没拿到新内容、或已经翻到底 → 停止翻页
+      state.done = fresh.length === 0 || state.page >= pageCount || fresh.length < 6;
+      moreEl.style.display = state.done ? 'none' : 'flex';
+      return fresh.length;
+    }).catch(function(e){
+      setStatus('加载失败：' + e.message);
+      state.done = true;
+      moreEl.style.display = 'none';
+    }).then(function(result){
+      state.loading = false;
+      saveState();
+      return result;
+    });
   }
 
+  // ---------- 片源管理弹窗 ----------
+  var dialog = $('srcDialog');
+
+  function showSrcError(message){
+    $('srcErr').textContent = message || '';
+  }
+
+  function renderSourceDialog(){
+    var meta = $('srcMeta');
+    var originText = state.origin === 'file'
+      ? '当前来源：服务端文件 data/sources.json'
+      : '当前来源：环境变量种子（第一次修改后写入 data/sources.json，之后以文件为准）';
+    var lockText = state.writable ? '' : '<br><span style="color:var(--danger)">源配置已锁定（SOURCES_LOCKED=1），只能读取</span>';
+    meta.innerHTML = '共 ' + state.sources.length + ' 个 / 上限 ' + state.limit + '<br>' + originText + lockText;
+
+    var list = $('srcList');
+    list.innerHTML = '';
+    if (state.sources.length === 0){
+      var empty = document.createElement('div');
+      empty.className = 'dlg-tip';
+      empty.textContent = '还没有任何片源，添加一个即可开始浏览。';
+      list.appendChild(empty);
+    }
+    state.sources.forEach(function(s){
+      var row = document.createElement('div');
+      row.className = 'dlg-item';
+      var name = document.createElement('span');
+      name.className = 'nm';
+      name.textContent = s.name;
+      var host = document.createElement('span');
+      host.className = 'host';
+      host.textContent = hostOf(s.url);
+      host.title = s.url;
+      var tag = document.createElement('span');
+      tag.className = 'tag' + (s.addedBy === 'web' ? ' web' : '');
+      tag.textContent = s.addedBy === 'web' ? '自建' : '预置';
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'del';
+      del.textContent = '删除';
+      del.disabled = !state.writable;
+      del.onclick = function(){ removeSource(s); };
+      row.appendChild(name); row.appendChild(host); row.appendChild(tag); row.appendChild(del);
+      list.appendChild(row);
+    });
+
+    var disabled = !state.writable;
+    $('srcName').disabled = disabled;
+    $('srcUrl').disabled = disabled;
+    $('srcAddBtn').disabled = disabled;
+  }
+
+  function openSourceDialog(){
+    showSrcError('');
+    renderSourceDialog();
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  }
+
+  function closeSourceDialog(){
+    if (typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
+  }
+
+  $('srcCloseBtn').onclick = closeSourceDialog;
+
+  /** 拉取最新源列表并重渲染（源集合变化时才重载列表） */
+  function refreshSources(reloadList){
+    return api('/api/sources').then(function(view){
+      applySources(view);
+      renderFilters();
+      renderSourceDialog();
+      if (reloadList){
+        reset();
+        return load();
+      }
+      return undefined;
+    }).catch(function(e){
+      showSrcError('读取源配置失败：' + e.message);
+    });
+  }
+
+  $('srcAddBtn').onclick = function(){
+    var name = ($('srcName').value || '').trim();
+    var url = ($('srcUrl').value || '').trim();
+    showSrcError('');
+    if (!name || !url){ showSrcError('请填写名称和地址'); return; }
+    var btn = $('srcAddBtn');
+    btn.disabled = true;
+    api('/api/sources', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: name, url: url })
+    }).then(function(data){
+      $('srcName').value = '';
+      $('srcUrl').value = '';
+      var warnings = (data && data.warnings) || [];
+      return refreshSources(true).then(function(){
+        if (warnings.length) showSrcError(warnings.join('；'));
+      });
+    }).catch(function(e){
+      showSrcError(e.message);
+    }).then(function(){
+      btn.disabled = !state.writable;
+    });
+  };
+
+  function removeSource(source){
+    if (!state.writable) return;
+    if (!window.confirm('确定删除片源「' + source.name + '」？\n删除后该源的历史收藏将无法播放。')) return;
+    showSrcError('');
+    api('/api/sources?key=' + encodeURIComponent(source.key), { method: 'DELETE' })
+      .then(function(){ return refreshSources(true); })
+      .catch(function(e){ showSrcError(e.message); });
+  }
+
+  /** 用服务端返回的源视图更新本地状态（已勾选的保持勾选，新源默认勾选） */
+  function applySources(view){
+    state.sources = (view && view.sources) || [];
+    state.origin = (view && view.origin) || 'env';
+    state.writable = !(view && view.writable === false);
+    state.limit = (view && view.limit) || 20;
+    var next = {};
+    state.sources.forEach(function(s){
+      next[s.key] = state.enabled.hasOwnProperty(s.key) ? state.enabled[s.key] : true;
+    });
+    state.enabled = next;
+  }
+
+  // ---------- 会话内状态恢复（离开再回来保持原位） ----------
+  var SS_KEY = 'ltvx-discover-state';
+  function saveState(){
+    try {
+      sessionStorage.setItem(SS_KEY, JSON.stringify({
+        cat: state.cat, time: state.time, enabled: state.enabled, page: state.page
+      }));
+    } catch (e) { /* 隐私模式下忽略 */ }
+  }
+
+  /** 旧分类 id 迁移（老用户 sessionStorage 里可能还是 {"cat":"mv"}） */
+  function migrateCat(id){
+    if (!id) return 'all';
+    var mapped = state.legacy[id] || id;
+    if (mapped === 'all') return 'all';
+    if (groupOf(mapped) || leafOf(mapped)) return mapped;
+    return 'all';
+  }
+
+  var savedPage = 1;
+  function restoreState(){
+    try {
+      var saved = JSON.parse(sessionStorage.getItem(SS_KEY) || 'null');
+      if (!saved) return;
+      state.cat = migrateCat(saved.cat);
+      state.time = saved.time || 'all';
+      if (saved.enabled && typeof saved.enabled === 'object'){
+        Object.keys(state.enabled).forEach(function(key){
+          if (typeof saved.enabled[key] === 'boolean') state.enabled[key] = saved.enabled[key];
+        });
+      }
+      savedPage = Math.min(Math.max(parseInt(saved.page, 10) || 1, 1), 6);
+    } catch (e) { /* 坏数据按默认值走 */ }
+  }
+
+  // ---------- 启动 ----------
   $('moreBtn').onclick = function(){ if (state.done || state.loading) return; state.page += 1; load(); };
-  // 观看历史：与首页、播放页共用同一份历史记录（读取本站的 IndexedDB）
   $('histBtn').onclick = function(){
     if (window.ltvxOpenHistory) window.ltvxOpenHistory();
     else location.href = '/';
@@ -480,29 +609,29 @@
     if (kw) location.href = '/?s=' + encodeURIComponent(kw);
   };
 
-  // 恢复上次离开时选中的分类、时间、片源和已加载页数（同一个标签页内有效）
-  var savedPage = 1;
-  try {
-    var saved = JSON.parse(sessionStorage.getItem(SS_KEY) || 'null');
-    if (saved && CATS.some(function(c){ return c.id === saved.cat; })) {
-      state.cat = saved.cat;
-      state.time = saved.time || 'all';
-      if (saved.enabled) {
-        Object.keys(state.enabled).forEach(function(k){ if (typeof saved.enabled[k] === 'boolean') state.enabled[k] = saved.enabled[k]; });
-      }
-      savedPage = Math.min(Math.max(parseInt(saved.page, 10) || 1, 1), 6);
-    }
-  } catch(e) {}
-
-  renderFilters();
-  load().then(function(){
-    // 离开前已经加载了多页的，依次补回来
+  // 分类与源都从服务端取：失败时明确报错，绝不回退到硬编码（否则又会两边不一致）
+  Promise.all([api('/api/categories'), api('/api/sources')]).then(function(res){
+    var categories = res[0] || {};
+    var sourcesView = res[1] || {};
+    state.groups = categories.groups || [];
+    state.times = categories.times || [];
+    state.catalogTimes = categories.catalogTimes || [];
+    state.legacy = categories.legacyAliases || {};
+    applySources(sourcesView);
+    restoreState();
+    state.ready = true;
+    renderFilters();
+    return load();
+  }).then(function(){
+    // 离开前已经翻了几页的，依次补回来
     var more = function(){
-      if (state.page >= savedPage || state.done) return;
+      if (!state.ready || state.page >= savedPage || state.done) return Promise.resolve();
       state.page += 1;
       return load().then(more);
     };
     return more();
+  }).catch(function(e){
+    setStatus('配置加载失败，请刷新页面重试：' + e.message);
   });
 })();
 </script>

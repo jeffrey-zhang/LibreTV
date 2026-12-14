@@ -40,6 +40,8 @@ export function parseSearchList(
       year: typeof vod.vod_year === 'string' ? vod.vod_year : undefined,
       area: typeof vod.vod_area === 'string' ? vod.vod_area : undefined,
       remarks: typeof vod.vod_remarks === 'string' ? vod.vod_remarks : undefined,
+      // 上游更新时间：聚合结果按它倒序（缺省时排到最后）
+      time: typeof vod.vod_time === 'string' ? vod.vod_time : undefined,
       sourceUrl: source.url,
       isAdult: source.isAdult,
     };

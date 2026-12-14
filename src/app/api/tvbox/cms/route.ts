@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
-import { AGGREGATED_CATEGORIES, aggregateDetail, aggregateList, decodeAggregatedId, encodeAggregatedId } from '@/lib/aggregate';
-import { getEnvSources } from '@/lib/env-sources';
+import {
+  AGGREGATED_CATEGORIES,
+  aggregateDetail,
+  aggregateList,
+  decodeAggregatedId,
+  encodeAggregatedId,
+} from '@/lib/aggregate';
+import { getSources } from '@/lib/source-store';
 import { tvboxGuard, tvboxTokenQuery } from '@/lib/tvbox-auth';
 
 export const runtime = 'nodejs';
@@ -13,9 +19,11 @@ export const runtime = 'nodejs';
  * TVBox 里只加一条「LibreTV 聚合」，搜索、列表、播放就都和发现页一致了。
  *
  * 支持的参数与苹果CMS 一致：
- *   ?ac=list&pg=1&t=<分类>   最近更新（不分页也可，pg 缺省 1）
+ *   ?ac=class               分类列表（93 项 = 9 个一级 + 84 个叶子）
+ *   ?ac=list&pg=1&t=<分类>   分类列表（t 可传一级，服务端展开并按页轮转）
  *   ?wd=关键词              聚合搜索
  *   ?ac=detail&ids=<id>     详情（多条线路并列）
+ *   ?h=<小时>               只取最近 N 小时更新的内容
  */
 
 const PAGE_SIZE = 60;
@@ -33,6 +41,35 @@ function playUrlFor(origin: string, episodeUrl: string): string {
   return `${origin}/api/tvbox/play?u=${encodeURIComponent(episodeUrl)}${tvboxTokenQuery()}`;
 }
 
+/**
+ * 取出「分类」参数。
+ *
+ * ⚠️ `t` 在 TVBox 场景下被用了两次：一次是鉴权口令（配置地址写成
+ * `.../api/tvbox/cms?t=口令`），一次是分类 id（客户端追加 `&t=movie`）。
+ * 直接 `searchParams.get('t')` 拿到的是口令，分类会静默失效（永远落到「最新」）。
+ * 所以这里取全部 t 值，剔掉与当前口令相同的那一个，剩下的才是分类。
+ */
+function pickCategoryId(url: URL): string {
+  const token = process.env.TVBOX_TOKEN || process.env.PASSWORD || '';
+  const values = url.searchParams
+    .getAll('t')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const candidates = token ? values.filter((value) => value !== token) : values;
+  return candidates[0] || '';
+}
+
+/**
+ * TVBox 分类栏。
+ * `TVBOX_CLASS_LEAVES=0` 时只返回 9 个一级（电视端分类栏嫌长时的开关）。
+ */
+function classList(): Array<{ type_id: string; type_name: string }> {
+  const withLeaves = process.env.TVBOX_CLASS_LEAVES !== '0';
+  const items = withLeaves
+    ? AGGREGATED_CATEGORIES
+    : AGGREGATED_CATEGORIES.filter((item) => item.id === item.groupId);
+  return items.map((item) => ({ type_id: item.id, type_name: item.name }));
+}
 
 export async function GET(req: Request) {
   const guarded = tvboxGuard(req);
@@ -46,9 +83,13 @@ export async function GET(req: Request) {
   const wd = (url.searchParams.get('wd') || '').trim();
   const ids = (url.searchParams.get('ids') || url.searchParams.get('id') || '').trim();
   const pg = Math.max(1, parseInt(url.searchParams.get('pg') || '1', 10) || 1);
-  const categoryId = url.searchParams.get('t') || '';
+  const categoryId = pickCategoryId(url);
+  const hoursRaw = parseInt(url.searchParams.get('h') || '0', 10);
+  const h = Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : 0;
 
-  const sources = getEnvSources();
+  // 源来自服务端唯一一份配置：data/sources.json 优先，缺失时回落 DEFAULT_SOURCES 种子。
+  // 浏览器里加的源下一次请求就生效，TVBox 无需重启、无需改配置。
+  const { sources } = await getSources();
   if (sources.length === 0) {
     return NextResponse.json({ code: 0, msg: '服务端没有配置点播源', list: [] });
   }
@@ -107,15 +148,15 @@ export async function GET(req: Request) {
   // 此前这里漏了分支，ac=class 落进了列表分支，返回了 60 条影片和 pagecount 8414，
   // 导致 TVBox 无法正确解析分类。这里必须显式返回「纯分类」响应。
   if (ac === 'class') {
-    const classList = AGGREGATED_CATEGORIES.map((c) => ({ type_id: c.id, type_name: c.name }));
+    const categories = classList();
     return NextResponse.json({
       code: 1,
       msg: '数据列表',
       page: 1,
       pagecount: 1,
       limit: String(PAGE_SIZE),
-      total: classList.length,
-      class: classList,
+      total: categories.length,
+      class: categories,
     });
   }
 
@@ -124,6 +165,7 @@ export async function GET(req: Request) {
     wd: wd || undefined,
     page: wd ? 1 : pg,
     categoryId: categoryId || undefined,
+    h,
   });
 
   const list = items.slice(0, PAGE_SIZE).map((item) => ({
@@ -146,7 +188,7 @@ export async function GET(req: Request) {
     pagecount: wd ? 1 : pageCount,
     limit: String(PAGE_SIZE),
     total: list.length,
-    class: wd ? [] : AGGREGATED_CATEGORIES.map((c) => ({ type_id: c.id, type_name: c.name })),
+    class: wd ? [] : classList(),
     list,
   });
 }

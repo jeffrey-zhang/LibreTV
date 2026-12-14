@@ -20,6 +20,8 @@ export interface SearchResultItem {
   year?: string;
   area?: string;
   remarks?: string;
+  /** 上游 vod_time（形如 2026-03-09 16:07:09），聚合结果按它倒序 */
+  time?: string;
   /** 自定义源的 API 地址，详情请求需要 */
   sourceUrl?: string;
   isAdult?: boolean;

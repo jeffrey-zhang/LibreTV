@@ -35,6 +35,15 @@ describe('parseSearchList', () => {
     const items = parseSearchList({ list: [{}] }, source);
     expect(items[0].vodId).toBe('');
     expect(items[0].name).toBe('');
+    expect(items[0].time).toBeUndefined();
+  });
+
+  it('透传 vod_time（聚合结果按它倒序）', () => {
+    const items = parseSearchList(
+      { list: [{ vod_id: 1, vod_name: 'A', vod_time: '2026-03-09 16:07:09' }] },
+      source
+    );
+    expect(items[0].time).toBe('2026-03-09 16:07:09');
   });
 
   it('拒绝无效响应；list 缺失或 null 视为空结果', () => {

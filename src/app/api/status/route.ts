@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { isPasswordConfigured, sessionFromCookieHeader } from '@/lib/auth';
-import { getEnvSources } from '@/lib/env-sources';
+import { getSources } from '@/lib/source-store';
 import { getEnvLiveSources } from '@/lib/env-live-sources';
 import { getEnvSubscriptions } from '@/lib/env-subscriptions';
 import { getEnvRecommendSource } from '@/lib/env-recommend-source';
@@ -22,13 +22,17 @@ function clientOrigin(req: Request): string {
 export async function GET(req: Request) {
   const passwordRequired = isPasswordConfigured();
   const verified = passwordRequired && sessionFromCookieHeader(req.headers.get('cookie'));
+  // 当前生效的点播源：data/sources.json 优先，缺失时回落 DEFAULT_SOURCES 种子。
+  // 字段名保持 defaultSources 不变，前端 subscription-sync 零改动；
+  // 语义从「env 预置源」变成「当前生效源」，对用户是增强（浏览器加的源也会出现在这里）。
+  const { sources } = await getSources();
   return NextResponse.json({
     passwordRequired,
     verified,
     // 构建时由 next.config.ts 从 package.json 注入
     version: process.env.APP_VERSION || 'dev',
-    // 部署者通过 DEFAULT_SOURCES 预置的采集站
-    defaultSources: getEnvSources(),
+    // 当前生效的点播源（文件优先，env 为首次种子）
+    defaultSources: sources,
     // 部署者通过 DEFAULT_LIVE_SOURCES 预置的直播源（M3U 订阅）
     defaultLiveSources: getEnvLiveSources(),
     // 部署者通过 DEFAULT_SUBSCRIPTIONS 预置的 SourceList 订阅链接

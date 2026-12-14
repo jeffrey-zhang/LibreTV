@@ -10,7 +10,11 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
-    # 无状态服务：观看历史在浏览器 IndexedDB、设置在 localStorage，无需挂载卷
+    # 观看历史在浏览器 IndexedDB、设置在 localStorage，本不需要挂卷；
+    # 唯一需要持久化的是源配置：浏览器里增删的源写在 data/sources.json。
+    # 不挂卷也能跑，但容器重建后源配置会丢（回落到 DEFAULT_SOURCES 种子）。
+    volumes:
+      - ./data:/app/data
     environment:
       # 必填：访问密码（在 .env 中设置，缺失时 compose 启动即报错提醒）
       - PASSWORD=${PASSWORD:?请在 .env 中设置 PASSWORD}

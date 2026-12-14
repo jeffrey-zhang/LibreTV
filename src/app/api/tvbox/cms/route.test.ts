@@ -1,19 +1,26 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetSourceStoreForTest } from '@/lib/source-store';
 import { GET } from './route';
 
 /**
  * TVBox 聚合接口（/api/tvbox/cms）回归测试。
  *
- * 覆盖两次现场修复：
+ * 覆盖：
  * 1. 搜索兼容：TVBox 搜索发的是 `?wd=老友记&ac=detail`（带 ac=detail、不带 ids），
  *    旧逻辑按 `ac==='detail'` 判定详情 → 返回空列表 → 电视端搜不到。修复后只认 ids。
  *    本文件用「ac=detail&wd=老友记 必须有结果」锁住该修复，防止被改回详情分支。
- * 2. 分类扩展：ac=class 返回 35 个分类；细分分类 t=movie_action 能正常取数。
+ * 2. 分类扩展：ac=class 返回 93 项（9 一级 + 84 叶），一级分类 t=movie 能取到内容。
+ * 3. 源来自服务端配置：浏览器新增源后，同进程下一次请求就能用上。
  *
  * 上游一律 mock fetch，无真实网络；源地址用 .example.com（DNS 解析失败即视为公网放行）。
  */
 
 const TOKEN = 'test-tvbox-token';
+
+let tmpDir = '';
 
 /** 便于按 URL 分发的 mock 上游 */
 function installFetchMock(): ReturnType<typeof vi.fn> {
@@ -33,6 +40,7 @@ function installFetchMock(): ReturnType<typeof vi.fn> {
           { type_id: 1, type_name: '电影' },
           { type_id: 6, type_name: '动作片' },
           { type_id: 13, type_name: '国产剧' },
+          { type_id: 20, type_name: '古装仙侠' },
         ],
       });
     }
@@ -61,8 +69,8 @@ function installFetchMock(): ReturnType<typeof vi.fn> {
         code: 1,
         pagecount: 1,
         list: [
-          { vod_id: 1, vod_name: name, type_name: '动作片' },
-          { vod_id: 2, vod_name: `${name}外传`, type_name: '动作片' },
+          { vod_id: 1, vod_name: name, type_name: '动作片', vod_time: '2026-03-09 16:07:09' },
+          { vod_id: 2, vod_name: `${name}外传`, type_name: '动作片', vod_time: '2026-03-01 10:00:00' },
         ],
       });
     }
@@ -73,7 +81,7 @@ function installFetchMock(): ReturnType<typeof vi.fn> {
   return fn;
 }
 
-/** 设置 DEFAULT_SOURCES（单一源，key=env_0），url 用 .example.com 以通过 SSRF 校验 */
+/** 设置 DEFAULT_SOURCES（单源，key=env_0），url 用 .example.com 以通过 SSRF 校验 */
 function setSources(url: string): void {
   process.env.DEFAULT_SOURCES = JSON.stringify([{ name: '测试源', url }]);
 }
@@ -83,20 +91,30 @@ function makeRequest(query: string): Request {
   return new Request(`https://local.test/api/tvbox/cms?t=${encodeURIComponent(TOKEN)}${qs}`);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'libretv-tvbox-'));
+  // 指向一个不存在的文件：确定性地从 DEFAULT_SOURCES 种子起步（与改造前行为一致）
+  process.env.SOURCES_FILE = path.join(tmpDir, 'sources.json');
   // 守卫用 t 参数口令：设置 TVBOX_TOKEN 后 ?t=<TOKEN> 即放行
   process.env.TVBOX_TOKEN = TOKEN;
   setSources('https://cms-tvbox.example.com/api.php');
+  delete process.env.TVBOX_CLASS_LEAVES;
+  delete process.env.SOURCES_LOCKED;
+  resetSourceStoreForTest();
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
+  resetSourceStoreForTest();
+  delete process.env.SOURCES_FILE;
   delete process.env.DEFAULT_SOURCES;
   delete process.env.TVBOX_TOKEN;
+  delete process.env.TVBOX_CLASS_LEAVES;
+  await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
 describe('GET /api/tvbox/cms', () => {
-  it('ac=class 返回 35 个分类（5 大类 + 30 细分）', async () => {
+  it('ac=class 返回 93 项（9 一级 + 84 叶），含耽美', async () => {
     installFetchMock();
     const res = await GET(makeRequest('ac=class'));
     expect(res.status).toBe(200);
@@ -106,10 +124,31 @@ describe('GET /api/tvbox/cms', () => {
       list?: unknown;
     };
     expect(data.code).toBe(1);
-    expect(data.class).toHaveLength(35);
+    expect(data.class).toHaveLength(93);
     expect(data.class[0]).toEqual({ type_id: 'movie', type_name: '电影' });
+    expect(data.class[1]).toEqual({ type_id: 'movie_action', type_name: '电影·动作片' });
+    expect(data.class).toContainEqual({ type_id: 'bl', type_name: '耽美' });
     // 纯分类响应不应携带 list
     expect(data.list).toBeUndefined();
+  });
+
+  it('TVBOX_CLASS_LEAVES=0 时只返回 9 个一级', async () => {
+    process.env.TVBOX_CLASS_LEAVES = '0';
+    installFetchMock();
+    const res = await GET(makeRequest('ac=class'));
+    const data = (await res.json()) as { class: Array<{ type_id: string; type_name: string }> };
+    expect(data.class).toHaveLength(9);
+    expect(data.class.map((c) => c.type_id)).toEqual([
+      'movie',
+      'tv',
+      'variety',
+      'anime',
+      'short',
+      'doc',
+      'sports',
+      'bl',
+      'other',
+    ]);
   });
 
   it('ac=detail&wd=老友记 走搜索分支（核心修复：必须有结果，不能返回空）', async () => {
@@ -132,13 +171,34 @@ describe('GET /api/tvbox/cms', () => {
     expect(calledUrls.some((u) => u.includes('ids='))).toBe(false);
   });
 
-  it('ac=list&t=movie_action&pg=1 细分分类有结果', async () => {
+  it('ac=list&t=movie_action&pg=1 二级分类有结果', async () => {
     installFetchMock();
     const res = await GET(makeRequest('ac=list&t=movie_action&pg=1'));
     expect(res.status).toBe(200);
     const data = (await res.json()) as { code: number; list: Array<{ vod_name: string }> };
     expect(data.code).toBe(1);
     expect(data.list.length).toBeGreaterThan(0);
+  });
+
+  it('ac=list&t=movie&pg=1 一级分类有结果（展开叶子后取数）', async () => {
+    const fetchSpy = installFetchMock();
+    const res = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    const data = (await res.json()) as { code: number; list: Array<{ vod_name: string }> };
+    expect(data.code).toBe(1);
+    expect(data.list.length).toBeGreaterThan(0);
+    // 必须真的带上了分类 t（而不是退化成「最新」）
+    const calledUrls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(calledUrls.some((u) => u.includes('ac=videolist') && /[?&]t=\d/.test(u))).toBe(true);
+  });
+
+  it('t=bl 走目录型分类，返回耽美目录数据', async () => {
+    const fetchSpy = installFetchMock();
+    const res = await GET(makeRequest('ac=list&t=bl&pg=1'));
+    const data = (await res.json()) as { code: number; list: Array<{ vod_name: string }> };
+    expect(data.code).toBe(1);
+    expect(data.list.length).toBeGreaterThan(0);
+    // 目录型不查采集站
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('ac=detail&ids=<真实id> 返回非空 vod_play_url 与 vod_play_from', async () => {
@@ -162,5 +222,25 @@ describe('GET /api/tvbox/cms', () => {
     const data = (await res.json()) as { code: number; list: Array<{ vod_name: string }> };
     expect(data.code).toBe(1);
     expect(data.list.length).toBeGreaterThan(0);
+  });
+
+  it('h 参数透传到上游', async () => {
+    const fetchSpy = installFetchMock();
+    await GET(makeRequest('ac=list&t=movie_action&h=24'));
+    const calledUrls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(calledUrls.some((u) => u.includes('h=24'))).toBe(true);
+  });
+
+  it('浏览器新增源后无需重启：下一次分类请求就会用到新源', async () => {
+    const { addSource } = await import('@/lib/source-store');
+    const added = await addSource({ name: '新加的源', url: 'https://newly-added.example.com/api.php' });
+    const fetchSpy = installFetchMock();
+    await GET(makeRequest('ac=list&t=movie_action&pg=1'));
+    const calledUrls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(calledUrls.some((u) => u.includes('newly-added.example.com'))).toBe(true);
+    // 新源的 key 会出现在聚合后的 vod_id 里
+    const res = await GET(makeRequest('ac=list&t=movie_action&pg=1'));
+    const data = (await res.json()) as { list: Array<{ vod_id: string }> };
+    expect(data.list.some((item) => item.vod_id.includes(added.key))).toBe(true);
   });
 });

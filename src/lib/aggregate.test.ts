@@ -1,16 +1,41 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGGREGATED_CATEGORIES,
   MAX_CATEGORY_LEAVES,
   TVBOX_CATEGORIES,
+  aggregateList,
+  checkSourceUrlAllowed,
   parseSourceClasses,
   resolveCategoryTypeIds,
   type SourceClass,
 } from './aggregate';
+import type { SourceConfig } from './types';
+
+/**
+ * 聚合层单测。
+ *
+ * 分类解析从「35 条 include/exclude 正则」改为「categories.ts 的中文名精确匹配」，
+ * 一级分类还要「展开全部叶子 + 按页轮转取 3 个」，本文件把这些新语义全部锁住：
+ * 精确匹配、轮转窗口、目录型分类（耽美）、时间排序、h 透传。
+ */
 
 /** 从 {typeId: typeName} 便捷构造 class 数组 */
 function classes(map: Record<string, string>): SourceClass[] {
   return Object.entries(map).map(([typeId, typeName]) => ({ typeId, typeName }));
+}
+
+/** 一个 6 个电影叶子的站（用于验证轮转窗口） */
+const MOVIE_CLASSES = classes({
+  '1': '动作片',
+  '2': '喜剧片',
+  '3': '爱情片',
+  '4': '科幻片',
+  '5': '恐怖片',
+  '6': '剧情片',
+});
+
+function source(key: string, host: string): SourceConfig {
+  return { key, name: key, url: `https://${host}.example.com/api.php/provide/vod` };
 }
 
 describe('parseSourceClasses', () => {
@@ -45,142 +70,268 @@ describe('parseSourceClasses', () => {
   });
 });
 
-describe('resolveCategoryTypeIds', () => {
-  it('光速：电影优先取「电影片」及电影叶子分类', () => {
-    const cs = classes({
-      '1': '电影片', '2': '连续剧', '3': '综艺片', '4': '动漫片',
-      '6': '动作片', '7': '喜剧片', '13': '国产剧', '20': '记录片',
-    });
-    expect(resolveCategoryTypeIds(cs, 'movie')).toEqual(['1', '6', '7']);
-  });
-
-  it('360：电影/连续剧/综艺/动漫/纪录片分别解析到正确 t', () => {
-    const cs = classes({
-      '1': '电影', '2': '连续剧', '3': '综艺', '4': '动漫',
-      '6': '动作片', '7': '喜剧片', '13': '国产剧', '16': '欧美剧', '27': '纪录片', '29': '动画片', '38': '国产动漫',
-    });
-    expect(resolveCategoryTypeIds(cs, 'movie')).toEqual(['1', '6', '7']);
-    expect(resolveCategoryTypeIds(cs, 'tv')).toEqual(['2', '13', '16']);
-    expect(resolveCategoryTypeIds(cs, 'variety')).toEqual(['3']);
-    expect(resolveCategoryTypeIds(cs, 'anime')).toEqual(['4', '29', '38']);
-    expect(resolveCategoryTypeIds(cs, 'doc')).toEqual(['27']);
-  });
-
-  it('魔都：没有「电影」，用 7=电影；动漫无聚合项但有多叶子可取', () => {
-    const cs = classes({
-      '7': '电影', '8': '连续剧', '9': '综艺', '24': '记录片',
-      '1': '国产动漫', '2': '日韩动漫', '3': '欧美动漫', '5': '动漫电影',
-    });
-    expect(resolveCategoryTypeIds(cs, 'movie')).toEqual(['7']);
-    expect(resolveCategoryTypeIds(cs, 'anime')).toEqual(['1', '2', '3']);
-    expect(resolveCategoryTypeIds(cs, 'doc')).toEqual(['24']);
-  });
-
-  it('电影要排除「动漫电影」「电影解说」「伦理片」，且「纪录片」不算「片」类', () => {
-    const cs = classes({
-      '1': '电影', '20': '动漫电影', '35': '电影解说', '34': '伦理片', '16': '记录片', '6': '动作片',
-    });
-    const ids = resolveCategoryTypeIds(cs, 'movie', 5);
-    expect(ids).toContain('1');
-    expect(ids).toContain('6');
-    expect(ids).not.toContain('20');
-    expect(ids).not.toContain('35');
-    expect(ids).not.toContain('34');
-    expect(ids).not.toContain('16');
-  });
-
-  it('「喜剧片」「剧情片」归电影而非电视剧', () => {
-    const cs = classes({ '7': '喜剧片', '11': '剧情片', '1': '电视剧' });
-    expect(resolveCategoryTypeIds(cs, 'movie', 5)).toEqual(['7', '11']);
-    expect(resolveCategoryTypeIds(cs, 'tv', 5)).toEqual(['1']);
-  });
-
-  it('「记录片」「纪录片」两种写法都能识别为纪录片', () => {
-    expect(resolveCategoryTypeIds(classes({ '20': '记录片' }), 'doc')).toEqual(['20']);
-    expect(resolveCategoryTypeIds(classes({ '27': '纪录片' }), 'doc')).toEqual(['27']);
-  });
-
-  it('无匹配分类时返回空数组（让调用方跳过该站，绝不用错误 t）', () => {
-    expect(resolveCategoryTypeIds(classes({ '1': '综艺', '2': '短剧' }), 'movie')).toEqual([]);
-  });
-
-  it('未知聚合分类返回空数组', () => {
-    expect(resolveCategoryTypeIds(classes({ '1': '电影' }), 'unknown')).toEqual([]);
-  });
-
-  it('最多返回 MAX_CATEGORY_LEAVES 个', () => {
-    const cs = classes({
-      '1': '电影', '6': '动作片', '7': '喜剧片', '8': '爱情片', '9': '科幻片', '10': '恐怖片',
-    });
-    expect(resolveCategoryTypeIds(cs, 'movie')).toHaveLength(MAX_CATEGORY_LEAVES);
-  });
-});
-
-describe('分类定义（5 大类 + 30 细分 = 35）', () => {
-  it('AGGREGATED_CATEGORIES 与 TVBOX_CATEGORIES 是同一份 35 项', () => {
-    expect(TVBOX_CATEGORIES).toHaveLength(35);
-    // 兼容别名必须指向同一数组，避免两处定义漂移
+describe('分类清单（9 组 / 84 叶 = 93 项）', () => {
+  it('AGGREGATED_CATEGORIES 与 TVBOX_CATEGORIES 是同一份 93 项', () => {
+    expect(AGGREGATED_CATEGORIES).toHaveLength(93);
     expect(AGGREGATED_CATEGORIES).toBe(TVBOX_CATEGORIES);
   });
 
-  it('5 个主分类按 movie→tv→variety→anime→doc 顺序出现，名称为短名', () => {
-    const ids = TVBOX_CATEGORIES.map((c) => c.id);
-    const mainIds = ['movie', 'tv', 'variety', 'anime', 'doc'];
-    // 主分类的相对顺序保持不变（每个大类后紧跟其细分）
+  it('9 个一级按 movie→…→other 顺序出现，名称为短名', () => {
+    const ids = AGGREGATED_CATEGORIES.map((c) => c.id);
+    const mainIds = ['movie', 'tv', 'variety', 'anime', 'short', 'doc', 'sports', 'bl', 'other'];
     const positions = mainIds.map((id) => ids.indexOf(id));
     expect(positions.every((p) => p >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
-    // 主分类名称应为不带层级前缀的短名
-    const nameOf = new Map(TVBOX_CATEGORIES.map((c) => [c.id, c.name]));
-    expect(mainIds.map((id) => nameOf.get(id))).toEqual(['电影', '电视剧', '综艺', '动漫', '纪录片']);
+    const nameOf = new Map(AGGREGATED_CATEGORIES.map((c) => [c.id, c.name]));
+    expect(mainIds.map((id) => nameOf.get(id))).toEqual([
+      '电影',
+      '电视剧',
+      '综艺',
+      '动漫',
+      '短剧',
+      '纪录片',
+      '体育',
+      '耽美',
+      '其他',
+    ]);
   });
 
-  it('分类 id 唯一、名称唯一', () => {
-    const ids = TVBOX_CATEGORIES.map((c) => c.id);
-    const names = TVBOX_CATEGORIES.map((c) => c.name);
+  it('分类 id 与展示名唯一', () => {
+    const ids = AGGREGATED_CATEGORIES.map((c) => c.id);
+    const names = AGGREGATED_CATEGORIES.map((c) => c.name);
     expect(new Set(ids).size).toBe(ids.length);
     expect(new Set(names).size).toBe(names.length);
   });
+});
 
-  it('细分分类规则已合并：movie_action 命中各站「动作片」', () => {
-    const cs = classes({ '1': '电影', '6': '动作片', '7': '喜剧片' });
-    // 细分分类按中文名精确匹配，只应取「动作片」而非「喜剧片」
-    expect(resolveCategoryTypeIds(cs, 'movie_action')).toEqual(['6']);
+describe('resolveCategoryTypeIds：二级分类精确匹配', () => {
+  it('movie_action 只命中「动作片」', () => {
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'movie_action')).toEqual(['1']);
   });
 
-  it('细分分类规则已合并：tv_cn / anime_movie / variety_cn 均能解析', () => {
+  it('站内没有该分类时返回空数组（调用方跳过该站，绝不用错误 t）', () => {
+    expect(resolveCategoryTypeIds(classes({ '1': '综艺', '2': '短剧' }), 'movie_action')).toEqual([]);
+  });
+
+  it('精确名不会串味：古装片 ≠ 古装仙侠、短片 ≠ 短剧、电影解说 ≠ 电影', () => {
+    const cs = classes({ '1': '古装仙侠', '2': '短片', '3': '电影解说', '4': '古装片' });
+    expect(resolveCategoryTypeIds(cs, 'movie_costume')).toEqual(['4']);
+    expect(resolveCategoryTypeIds(cs, 'movie_shortfilm')).toEqual(['2']);
+    expect(resolveCategoryTypeIds(cs, 'movie_general')).toEqual([]);
+    expect(resolveCategoryTypeIds(cs, 'other_explain')).toEqual(['3']);
+  });
+
+  it('敏感分类照常解析（只标记不过滤）', () => {
+    const cs = classes({ '1': '伦理片', '2': '里番动漫', '3': '擦边短剧' });
+    expect(resolveCategoryTypeIds(cs, 'movie_ethics')).toEqual(['1']);
+    expect(resolveCategoryTypeIds(cs, 'anime_hentai')).toEqual(['2']);
+    expect(resolveCategoryTypeIds(cs, 'short_edge')).toEqual(['3']);
+  });
+
+  it('同义写法（家庭片 / 家庭篇）各自独立命中', () => {
+    const cs = classes({ '1': '家庭片', '2': '家庭篇' });
+    expect(resolveCategoryTypeIds(cs, 'movie_family')).toEqual(['1']);
+    expect(resolveCategoryTypeIds(cs, 'movie_family_alt')).toEqual(['2']);
+  });
+});
+
+describe('resolveCategoryTypeIds：一级分类轮转窗口', () => {
+  it('第一页取前 3 个叶子，第二页取接下来 3 个，第三页回卷', () => {
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'movie', { page: 1 })).toEqual(['1', '2', '3']);
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'movie', { page: 2 })).toEqual(['4', '5', '6']);
+    // 6 个叶子、窗口 3：第 3 页 start = 6 % 6 = 0，回到开头
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'movie', { page: 3 })).toEqual(['1', '2', '3']);
+  });
+
+  it('叶子数不足窗口时全量返回', () => {
+    const cs = classes({ '1': '纪录片', '2': '记录片' });
+    expect(resolveCategoryTypeIds(cs, 'doc')).toEqual(['1', '2']);
+  });
+
+  it('每个站最多返回 MAX_CATEGORY_LEAVES 个', () => {
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'movie')).toHaveLength(MAX_CATEGORY_LEAVES);
+  });
+
+  it('「短剧」父分类为空也能通过其叶子取到内容（回归 D3）', () => {
+    // 采集站常见形态：有「短剧」这个父分类但返回 0 条，内容都在叶子分类里
     const cs = classes({
-      '13': '国产剧', '16': '欧美剧', '20': '动漫电影', '3': '大陆综艺', '4': '动漫',
+      '31': '短剧',
+      '41': '古装仙侠',
+      '42': '现代都市',
+      '43': '反转爽剧',
     });
-    expect(resolveCategoryTypeIds(cs, 'tv_cn')).toEqual(['13']);
-    expect(resolveCategoryTypeIds(cs, 'tv_us')).toEqual(['16']);
-    expect(resolveCategoryTypeIds(cs, 'anime_movie')).toEqual(['20']);
-    expect(resolveCategoryTypeIds(cs, 'variety_cn')).toEqual(['3']);
+    const page1 = resolveCategoryTypeIds(cs, 'short', { page: 1 });
+    expect(page1).toContain('41');
+    expect(page1).toHaveLength(3);
+    // 「短剧」父分类本身仍然会被命中，但它只是众多叶子之一，不会独占整页
+    const all = resolveCategoryTypeIds(cs, 'short', { page: 1, max: 10 });
+    expect(all).toEqual(['31', '41', '42', '43']);
   });
 
-  it('每个分类 id 都能在规则表中找到（否则会被当成「最新」而忽略分类）', () => {
-    // resolveCategoryTypeIds 对未知分类返回 []；用一个必然命中的分类名探测，
-    // 主分类/细分分类都应有规则。这里用「动作片」只对 movie_action 类命中，
-    // 因此改为：对每个 id 传入该分类规则一定能匹配的合成 class。
-    const probes: Record<string, string> = {
-      movie: '电影', tv: '电视剧', variety: '综艺', anime: '动漫', doc: '纪录片',
-      movie_action: '动作片', movie_comedy: '喜剧片', movie_romance: '爱情片',
-      movie_scifi: '科幻片', movie_drama: '剧情片', movie_war: '战争片',
-      movie_horror: '恐怖片', movie_thriller: '惊悚片', movie_mystery: '悬疑片',
-      movie_crime: '犯罪片', movie_costume: '古装片', movie_short: '短片',
-      tv_cn: '国产剧', tv_us: '欧美剧', tv_hk: '香港剧', tv_kr: '韩国剧',
-      tv_jp: '日本剧', tv_tw: '台湾剧', tv_th: '泰国剧', tv_overseas: '海外剧',
-      tv_short: '短剧',
-      variety_cn: '大陆综艺', variety_hk_tw: '港台综艺', variety_jp_kr: '日韩综艺',
-      variety_west: '欧美综艺',
-      anime_cn: '国产动漫', anime_jp_kr: '日韩动漫', anime_west: '欧美动漫',
-      anime_hk_tw: '港台动漫', anime_movie: '动漫电影',
-    };
-    for (const category of TVBOX_CATEGORIES) {
-      const probe = probes[category.id];
-      expect(probe, `分类 ${category.id} 缺少探测样本`).toBeTruthy();
-      const resolved = resolveCategoryTypeIds(classes({ '9': probe }), category.id);
-      expect(resolved, `分类 ${category.id} 应解析出规则`).toEqual(['9']);
+  it('跨叶子去重：两个叶子命中同一个 type_id 只取一次', () => {
+    // 「电影」与「电影片」都只有一条 class 时不会重复
+    const cs = classes({ '7': '电影' });
+    expect(resolveCategoryTypeIds(cs, 'movie', { page: 1, max: 10 })).toEqual(['7']);
+  });
+
+  it('未知分类返回空数组', () => {
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'unknown')).toEqual([]);
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, '')).toEqual([]);
+  });
+});
+
+describe('resolveCategoryTypeIds：目录型分类', () => {
+  it('bl 与 bl_pick 都返回空数组（不走采集站 class）', () => {
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'bl')).toEqual([]);
+    expect(resolveCategoryTypeIds(MOVIE_CLASSES, 'bl_pick')).toEqual([]);
+  });
+});
+
+/** 安装 mock fetch：按 URL 分发 class / 列表 / 搜索 / 详情 */
+function installFetchMock(): ReturnType<typeof vi.fn> {
+  const fn = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (url.includes('ac=list')) {
+      return json({
+        code: 1,
+        class: [
+          { type_id: 1, type_name: '动作片' },
+          { type_id: 2, type_name: '喜剧片' },
+          { type_id: 3, type_name: '爱情片' },
+          { type_id: 4, type_name: '科幻片' },
+          { type_id: 5, type_name: '恐怖片' },
+          { type_id: 6, type_name: '剧情片' },
+        ],
+      });
     }
+    if (url.includes('ac=videolist')) {
+      const t = /[?&]t=(\d+)/.exec(url)?.[1];
+      const wd = /[?&]wd=([^&]*)/.exec(url)?.[1];
+      const name = t ? `分类${t}影片` : wd ? decodeURIComponent(wd) : '最新影片';
+      return json({
+        code: 1,
+        pagecount: 3,
+        list: [
+          { vod_id: `${t || 'x'}1`, vod_name: name, vod_time: '2026-03-09 16:07:09', type_name: '动作片' },
+          { vod_id: `${t || 'x'}2`, vod_name: `${name}外传`, vod_time: '2026-03-01 10:00:00' },
+        ],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  });
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete process.env.SOURCES_ALLOW_PRIVATE;
+});
+
+describe('aggregateList', () => {
+  it('一级分类：按页轮转取叶子，两页内容不重复', async () => {
+    installFetchMock();
+    const sources = [source('env_0', 'agg-movie')];
+    const page1 = await aggregateList(sources, { categoryId: 'movie', page: 1 });
+    const page2 = await aggregateList(sources, { categoryId: 'movie', page: 2 });
+    expect(page1.items.length).toBeGreaterThan(0);
+    expect(page2.items.length).toBeGreaterThan(0);
+    const names1 = new Set(page1.items.map((i) => i.title));
+    const names2 = page2.items.map((i) => i.title);
+    expect(names2.some((name) => names1.has(name))).toBe(false);
+  });
+
+  it('分类请求携带上游 t 与 pg，并按 vod_time 倒序', async () => {
+    const fetchSpy = installFetchMock();
+    const sources = [source('env_0', 'agg-sort')];
+    const result = await aggregateList(sources, { categoryId: 'movie_action', page: 1 });
+    const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((u) => u.includes('ac=videolist') && u.includes('t=1') && u.includes('pg=1'))).toBe(true);
+    // 2026-03-09 的那条排在 2026-03-01 之前
+    expect(result.items[0].time).toBe('2026-03-09 16:07:09');
+    expect(result.items[0].time! >= result.items[1].time!).toBe(true);
+  });
+
+  it('h 参数透传到上游查询串', async () => {
+    const fetchSpy = installFetchMock();
+    const sources = [source('env_0', 'agg-hours')];
+    await aggregateList(sources, { categoryId: 'movie_action', page: 1, h: 24 });
+    const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((u) => u.includes('h=24'))).toBe(true);
+  });
+
+  it('搜索：原样转发 wd，不做本地过滤', async () => {
+    const fetchSpy = installFetchMock();
+    const sources = [source('env_0', 'agg-search')];
+    const result = await aggregateList(sources, { wd: '老友记', page: 1 });
+    const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((u) => u.includes('wd=') && !u.includes('ids='))).toBe(true);
+    expect(result.items.length).toBeGreaterThan(0);
+  });
+
+  it('无分类无搜索：取各站最新', async () => {
+    installFetchMock();
+    const sources = [source('env_0', 'agg-latest')];
+    const result = await aggregateList(sources, { page: 1 });
+    expect(result.items.length).toBeGreaterThan(0);
+  });
+
+  it('目录型分类 bl：读 bl-catalog.json 分页返回，refs 可直接播放', async () => {
+    // 目录分支不访问网络
+    const fetchSpy = installFetchMock();
+    const result = await aggregateList([source('env_0', 'agg-bl')], { categoryId: 'bl', page: 1 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(result.items.length).toBeGreaterThan(0);
+    expect(result.page).toBe(1);
+    expect(result.pageCount).toBeGreaterThanOrEqual(1);
+    const first = result.items[0];
+    expect(first.refs).toHaveLength(1);
+    expect(first.refs[0].sourceKey).not.toBe('');
+    expect(first.refs[0].vodId).not.toBe('');
+    // 目录条目按 time 倒序
+    const times = result.items.map((i) => i.time || '');
+    expect([...times].sort((a, b) => b.localeCompare(a))).toEqual(times);
+  });
+
+  it('目录型分类 bl_pick 与 bl 等价', async () => {
+    const byGroup = await aggregateList([], { categoryId: 'bl', page: 1 });
+    const byLeaf = await aggregateList([], { categoryId: 'bl_pick', page: 1 });
+    expect(byLeaf.items.map((i) => i.title)).toEqual(byGroup.items.map((i) => i.title));
+  });
+
+  it('目录型年份筛选只保留该年', async () => {
+    const all = await aggregateList([], { categoryId: 'bl', page: 1 });
+    const year = all.items.find((i) => i.year)?.year;
+    expect(year).toBeTruthy();
+    const filtered = await aggregateList([], { categoryId: 'bl', page: 1, year });
+    expect(filtered.items.length).toBeGreaterThan(0);
+    expect(filtered.items.every((i) => i.year === year)).toBe(true);
+  });
+
+  it('未知分类视为最新，不会把非法 t 透传给采集站', async () => {
+    const fetchSpy = installFetchMock();
+    await aggregateList([source('env_0', 'agg-unknown')], { categoryId: 'nope', page: 1 });
+    const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((u) => u.includes('t=nope'))).toBe(false);
+  });
+});
+
+describe('checkSourceUrlAllowed', () => {
+  it('默认走严格口径：内网地址被拒绝', async () => {
+    const verdict = await checkSourceUrlAllowed('http://127.0.0.1:8080/api.php');
+    expect(verdict.ok).toBe(false);
+  });
+
+  it('SOURCES_ALLOW_PRIVATE=1 时只校验协议，放行内网', async () => {
+    process.env.SOURCES_ALLOW_PRIVATE = '1';
+    expect((await checkSourceUrlAllowed('http://192.168.1.9:8080/api.php')).ok).toBe(true);
+    expect((await checkSourceUrlAllowed('ftp://192.168.1.9/api.php')).ok).toBe(false);
+    expect((await checkSourceUrlAllowed('not-a-url')).ok).toBe(false);
   });
 });
