@@ -459,12 +459,14 @@ export async function warmDiscoverCache(overrides: Partial<WarmConfig> = {}): Pr
             noCache: true,
             ttlSeconds: config.ttlSeconds,
           });
-          // 按「真的拿到内容」判定成功：allSettled 下即使全部源超时也会 resolve，
-          // 只看「没抛错」会把空结果计成成功，/api/status 的统计就失真了
-          if (result.items.length > 0) run.lastSuccess += 1;
+          // 按「真的拿到完整内容」判定成功：allSettled 下即使全部源超时也会 resolve，
+          // 只看「没抛错」会把空结果计成成功；只看 items.length 会把**软死线到点的部分结果**
+          // 也计成成功（它只活 20 秒，下一轮还得重刷）——partial 一律算失败并记进 lastErrors，
+          // 这样 /api/status 能看出「这一页其实没预热好」。
+          if (result.items.length > 0 && !result.partial) run.lastSuccess += 1;
           else {
             run.lastFailed += 1;
-            if (run.lastErrors.length < 10) run.lastErrors.push(`${categoryId}#${page}: 返回 0 条`);
+            if (run.lastErrors.length < 10) run.lastErrors.push(`${categoryId}#${page}: 部分结果/0 条`);
           }
         } catch (error) {
           run.lastFailed += 1;

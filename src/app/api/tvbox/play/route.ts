@@ -39,6 +39,9 @@ export async function GET(req: Request) {
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         Accept: '*/*',
       },
+      // 这里只取播放列表文本（通常几十 KB，几千片的超长列表也就几百 KB），
+      // 整链 15s 死线可以接受：不存在「切断慢速大文件」的问题（那正是 /api/proxy
+      // 通用透传要改看门狗的原因）。为它加逐块看门狗属于过度设计。
       signal: AbortSignal.timeout(15000),
     });
     if (!result.res.ok) throw new Error(`HTTP ${result.res.status}`);

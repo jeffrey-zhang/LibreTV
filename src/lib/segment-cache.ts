@@ -285,8 +285,13 @@ export async function getCachedSegment(url: string): Promise<Buffer | null> {
  * 预取器原来用 getCachedSegment 做存在性判断，等于把整片（≤32MB）读进内存再丢掉；
  * 24 路并发预取时纯浪费 I/O 与内存带宽，磁盘慢的机器上预取吞吐被自己拖垮。
  * 这里只 stat 一次（外加读一个小 meta），顺带完成 TTL 判定。
+ *
+ * `opts.touch`（默认 true）：命中时是否刷新 mtime（LRU 语义）。
+ * 预取器的存在性检查必须传 `{ touch: false }`——它检查的是「将来要播的片有没有备好」，
+ * 不是「用户看过这片」。若也刷 mtime，预取窗口里 100 个没人看过的分片都会被标成
+ * 「最近使用」，LRU 淘汰时反而先踢掉真正很久没看的条目。
  */
-export async function hasCachedSegment(url: string): Promise<boolean> {
+export async function hasCachedSegment(url: string, opts: { touch?: boolean } = {}): Promise<boolean> {
   const kind = kindOf(url);
   if (!kind) return false;
   const bucket = bucketOf(kind);
@@ -307,8 +312,10 @@ export async function hasCachedSegment(url: string): Promise<boolean> {
     }
   }
   // 命中就刷新 mtime（LRU 语义），失败不影响判定
-  const now = new Date();
-  void utimes(file, now, now).catch(() => {});
+  if (opts.touch !== false) {
+    const now = new Date();
+    void utimes(file, now, now).catch(() => {});
+  }
   return true;
 }
 
@@ -330,6 +337,23 @@ interface BucketState {
   scanning: boolean;
   /** 扫描窗口内新增的字节（避免收尾重扫把并发写入的增量覆盖掉） */
   pendingBytes: number;
+  /**
+   * 扫描互斥链：**同一桶同时只允许一个磁盘扫描**。
+   *
+   * 没有它时两个扫描会互相踩记账：A 扫完把 pendingBytes 清零，B 随后用**更早的目录快照**
+   * + 已被清零的 pending 写回 totalBytes → 记账偏小 → `evictIfNeeded` 读到
+   * `total <= maxBytes` 直接 return，跳过淘汰，桶停在超限状态直到下一个定时清理周期。
+   */
+  scanChain: Promise<void>;
+  /**
+   * 排队中 + 执行中的扫描数（>0 即 `scanning === true`）。
+   *
+   * 用它而不是布尔量，是因为 `scanning` 必须在**排队之前**就置位：排队期间完成的写入
+   * 要继续挂到 pendingBytes，否则会被随后那次扫描的磁盘快照覆盖掉（写入在快照之后才落盘
+   * 时，快照里没有它，pending 里也没有 → totalBytes 偏小）。深度计数保证只有最后一个
+   * 扫描退出时才清 `scanning`。
+   */
+  scanDepth: number;
 }
 
 interface SegmentCacheGlobals {
@@ -348,7 +372,7 @@ interface SegmentCacheGlobals {
 }
 
 function freshBucketState(): BucketState {
-  return { totalBytes: -1, scanning: false, pendingBytes: 0 };
+  return { totalBytes: -1, scanning: false, pendingBytes: 0, scanChain: Promise.resolve(), scanDepth: 0 };
 }
 
 function getGlobals(): SegmentCacheGlobals {
@@ -357,6 +381,13 @@ function getGlobals(): SegmentCacheGlobals {
   // 热重载/版本升级后旧对象可能只有单桶字段（totalBytes/scanning/pendingBytes），
   // 形状不对就重建；timerStarted 沿用，避免同一进程里起两个清理定时器。
   if (existing && existing.buckets && existing.buckets.segment && existing.buckets.image) {
+    // 旧形状没有 scanChain/scanDepth：直接 `.then` 会抛，必须在这里补齐。
+    // （dev 热重载、以及「先跑旧构建再跑新构建」的进程内升级都会遇到。）
+    for (const kind of ['segment', 'image'] as const) {
+      const b = existing.buckets[kind];
+      if (!b.scanChain) b.scanChain = Promise.resolve();
+      if (typeof b.scanDepth !== 'number') b.scanDepth = 0;
+    }
     return existing;
   }
   const created: SegmentCacheGlobals = {
@@ -417,17 +448,56 @@ function accountWrite(bucket: Bucket, delta: number): void {
  * 内存值偏低 → 短暂超限。用 scanning/pendingBytes 记账，扫完把窗口内的增量补回。
  */
 async function rescanTotal(bucket: Bucket): Promise<number> {
-  const state = getGlobals().buckets[bucket.kind];
+  return withScanAccounting(bucket.kind, () => scanTotal(bucket));
+}
+
+/**
+ * 在 scanning/pendingBytes 记账协议内执行一次磁盘统计，并把结果（含扫描窗口内的增量）
+ * 写回 `totalBytes`。
+ *
+ * 抽成公共函数是因为「重扫校准」和「用量快照」必须用同一套协议：bucketStats 原来直接
+ * `totalBytes = bytes`，扫描窗口内完成的写入会被覆盖丢掉（/api/status 短暂低估），
+ * 而 evictIfNeeded 可能正好读到这个偏低的数字。
+ *
+ * 并发正确性靠三件套，缺一不可：
+ * 1. **同步置位**（在排队之前就 `scanning = true`）：排队期间完成的写入必须继续挂到
+ *    pendingBytes，否则会被随后那次扫描的磁盘快照覆盖掉 → totalBytes 偏小 →
+ *    `evictIfNeeded` 读到 `total <= maxBytes` 提前 return → 桶停在超限状态直到下个清理周期。
+ * 2. **深度计数**（scanDepth）：只有最后一个扫描退出时才清 `scanning`，避免前一个扫描
+ *    把后来者的窗口一起关掉。
+ * 3. **互斥链**（scanChain）：同一桶同一时刻只有一次磁盘统计，杜绝「A 清零 pending、
+ *    B 用更早的快照写回」这种互相覆盖。
+ *
+ * 生产可达路径（不是只在测试里）：`/api/status` 的 bucketStats 会与写入路径排队中的淘汰
+ * 并发；`forceEvict()`（运维脚本，注释写明「绕过防抖与队列」）也会与链上淘汰并发。
+ */
+async function withScanAccounting(kind: CacheKind, scan: () => Promise<number>): Promise<number> {
+  const state = getGlobals().buckets[kind];
+  // 同步置位：必须在排队之前，见上面第 1 条
+  state.scanDepth += 1;
   state.scanning = true;
-  try {
-    const scanned = await scanTotal(bucket);
-    const pending = state.pendingBytes;
-    state.pendingBytes = 0;
-    state.totalBytes = Math.max(0, scanned + pending);
-    return state.totalBytes;
-  } finally {
-    state.scanning = false;
-  }
+  const run = state.scanChain.then(async () => {
+    try {
+      const scanned = await scan();
+      // 同一桶只有本扫描在跑，所以此刻的 pendingBytes 恰好是「本次扫描窗口内的写入」
+      const pending = state.pendingBytes;
+      state.pendingBytes = 0;
+      state.totalBytes = Math.max(0, scanned + pending);
+      return state.totalBytes;
+    } finally {
+      state.scanDepth -= 1;
+      if (state.scanDepth <= 0) {
+        state.scanDepth = 0;
+        state.scanning = false;
+      }
+    }
+  });
+  // 互斥链只用来排队，吞掉异常避免一次扫描失败把后续扫描全带死
+  state.scanChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 /** 淘汰目标：降到上限的 90%，留 10% 缓冲，避免每写一片就触发一次全量淘汰 */
@@ -455,7 +525,10 @@ async function evictIfNeeded(kind: CacheKind): Promise<void> {
   if (total < 0) {
     total = await rescanTotal(bucket);
   }
-  if (total <= bucket.maxBytes) return;
+  // 读到 ≤ 上限也不能直接放过：可能有另一次扫描正在跑（/api/status 的用量快照、链上淘汰），
+  // 它稍后才会把真实值写回。此时 return 会让「其实已经超限」的桶被跳过一整个清理周期。
+  // 下面这次 rescanTotal 走互斥链，排到它后面，拿到的是权威值。
+  if (total <= bucket.maxBytes && !state.scanning) return;
 
   // 超限：强制重扫，把内存值对齐真实磁盘（多入口累加、删除失败都会造成偏差）
   total = await rescanTotal(bucket);
@@ -505,6 +578,8 @@ async function evictIfNeeded(kind: CacheKind): Promise<void> {
       await unlink(entry.file.replace(/\.bin$/, '.meta')).catch(() => {});
       state.totalBytes = Math.max(0, state.totalBytes - entry.size);
     } catch (err) {
+      // 另一个淘汰任务（forceEvict / 定时清理）刚删掉同一个文件是正常竞争，不必刷日志
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
       console.warn(`[segment-cache:${kind}] 删除缓存文件失败，继续淘汰下一个:`, entry.file, err);
     }
   }
@@ -513,19 +588,22 @@ async function evictIfNeeded(kind: CacheKind): Promise<void> {
 }
 
 /**
- * 调度一次淘汰：串行化 + 防抖，写入路径调用、不阻塞请求。
+ * 调度一次淘汰：串行化 + 防抖，写入路径调用。
  * 多次写入只会排队，不会并发执行互相干扰。
  *
  * 防抖只在「尚未超限」时生效；一旦超限就立即排队，否则高频写入时
  * 3 秒防抖窗口内会持续超限（实测写 20MB 时停在正好 5MB 不再下压）。
+ *
+ * @returns 本次调度对应的完成信号（被防抖跳过时是已 resolve 的 Promise）。
+ *   调用方在**已超限**时应该 await 它，见 accountWriteAndEvict。
  */
-function scheduleEvict(kind: CacheKind): void {
+function scheduleEvict(kind: CacheKind): Promise<void> {
   const g = getGlobals();
   const bucket = bucketOf(kind);
   const now = Date.now();
   const overLimit = g.buckets[kind].totalBytes > bucket.maxBytes;
-  if (!overLimit && now - g.lastEvictMs < EVICT_DEBOUNCE_MS) return;
-  g.evictChain = g.evictChain
+  if (!overLimit && now - g.lastEvictMs < EVICT_DEBOUNCE_MS) return Promise.resolve();
+  const task = g.evictChain
     .then(() => {
       g.lastEvictMs = Date.now();
       return evictIfNeeded(kind);
@@ -533,12 +611,50 @@ function scheduleEvict(kind: CacheKind): void {
     .catch((err) => {
       console.warn(`[segment-cache:${kind}] 淘汰任务异常:`, err);
     });
+  g.evictChain = task;
+  return task;
 }
 
-/** 立即执行一次淘汰并等待完成（运维/验证用，绕过防抖与队列）；两个桶都过一遍 */
+/**
+ * 写入后记账 + 触发淘汰；**已经超限时等淘汰落地再返回**。
+ *
+ * 为什么必须等：不等的话调用方以为「写完就完了」，而桶可能停在超限状态直到 3 秒防抖后的
+ * 下一次调度（`forceEvict` 的「返回即在上限以内」后置条件也因此不成立——写路径排进链的
+ * 淘汰还没跑，调用方的 Promise 就已经 resolve 了）。
+ * 只有真的超限才等，正常写入（未超限）路径零开销。
+ */
+async function accountWriteAndEvict(bucket: Bucket, delta: number): Promise<void> {
+  accountWrite(bucket, delta);
+  const evicting = scheduleEvict(bucket.kind);
+  if (getGlobals().buckets[bucket.kind].totalBytes > bucket.maxBytes) {
+    await evicting;
+  }
+}
+
+/**
+ * 立即执行一次淘汰并等待完成（运维/验证用，绕过**防抖**）；两个桶都过一遍。
+ *
+ * 「绕过防抖」不等于「绕过互斥」，也不等于「不等别人」：
+ * 1. 先与 `evictChain` 串行 —— 与排队中的淘汰并发扫描同一个桶正是记账竞态的入口
+ *    （见 withScanAccounting 的注释）；
+ * 2. 写路径在任意时刻都可能往链上排新的淘汰，所以单轮无法保证「返回时桶已在上限以内」。
+ *    跑两轮（每轮都会真实降低一次占用），最后把队尾排空（等链的引用不再变化），
+ *    让这个后置条件对运维脚本与对抗性用例都成立。
+ */
 export async function forceEvict(): Promise<void> {
-  await evictIfNeeded('segment');
-  await evictIfNeeded('image');
+  const g = getGlobals();
+  for (let round = 0; round < 2; round += 1) {
+    // evictChain 内部已 catch，不会 reject；这里等的是「此刻的队尾」
+    await g.evictChain;
+    await evictIfNeeded('segment');
+    await evictIfNeeded('image');
+  }
+  // 排空：只有「等完之后链的引用没变」才说明期间没有新任务排进来
+  for (let i = 0; i < 5; i += 1) {
+    const tail = g.evictChain;
+    await tail;
+    if (g.evictChain === tail) break;
+  }
 }
 
 /**
@@ -560,15 +676,51 @@ export function startEvictTimer(): void {
 }
 
 /**
+ * 写入失败时清理 meta 的唯一安全姿势（C10）。
+ *
+ * `metaFile` 是**共享文件名**（按 URL 派生），不是「本次写入的那一份」：两个并发写者
+ * A/B 同一 URL 时，A 写完 meta 后 rename 失败，原来的 catch 会删掉 B 刚写好的 meta
+ * → B 的正文变成「有正文、无 meta」，而 getCachedSegment 对无 meta 条目不判 TTL
+ * （兼容旧缓存）→ 该条目退化成「永不过期」，只能等 LRU 淘汰。
+ *
+ * 两步判定：
+ * 1. 读回 meta，用「写入时刻 + 字节数」确认它仍是本次写出的那一份（已被别人覆盖就不动）；
+ * 2. 只有当**最终正文根本不存在**时才删：正文存在说明它属于某个写成功者，
+ *    meta 是它唯一的 TTL 依据，删掉就是上面那个 bug。
+ *
+ * 取舍：正文存在但其实是别人写的同尺寸内容时，我们可能留下一个「描述旧正文、writtenAt
+ * 却是新的」meta——最坏只是 TTL 从这次写入重新计时（轻微延长），远好于把别人的条目
+ * 变成永不过期。
+ */
+async function dropMetaIfOrphaned(
+  metaFile: string,
+  finalFile: string,
+  stamp: CacheMeta
+): Promise<void> {
+  const current = await readMeta(metaFile);
+  if (!current || current.writtenAt !== stamp.writtenAt || current.bytes !== stamp.bytes) return;
+  const bodyExists = await stat(finalFile).then(() => true).catch(() => false);
+  if (!bodyExists) await unlink(metaFile).catch(() => {});
+}
+
+/**
  * 写入缓存；失败（磁盘满、无权限）只是不缓存，不影响这次请求。
  *
  * 写临时文件 + 同目录 rename：POSIX 上 rename 是原子替换，读者只会看到旧完整文件或新完整文件，
  * 绝不会读到写了一半的分片。每个写入者用独立的临时文件名（随机后缀），并发写同一 URL 时不会
  * 互相截断对方的临时文件；最终内容由最后一个 rename 决定，始终是某一次完整写入。
+ *
+ * @param expectedBytes 调用方声明的应有字节数。传了就要求 `data.byteLength` 完全一致，
+ *   否则直接放弃写入——防止将来某个调用点又把「攒了一半的内容」当成完整文件落盘（C1 的最后一道保险）。
  */
-export async function putCachedSegment(url: string, data: Buffer): Promise<void> {
+export async function putCachedSegment(
+  url: string,
+  data: Buffer,
+  expectedBytes?: number
+): Promise<void> {
   const kind = kindOf(url);
   if (!kind) return;
+  if (expectedBytes !== undefined && data.byteLength !== expectedBytes) return;
   const bucket = bucketOf(kind);
   if (data.byteLength === 0 || data.byteLength > bucket.maxEntryBytes) return;
   const dirPath = bucket.dir();
@@ -577,6 +729,7 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
   const tmpFile = path.join(dirPath, `${path.basename(finalFile)}.${process.pid}.${randomUUID()}.tmp`);
   let tmpCreated = false;
   let metaWritten = false;
+  let metaStamp: CacheMeta | null = null;
   try {
     await mkdir(dirPath, { recursive: true });
     let previousSize = 0;
@@ -584,16 +737,18 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
     await writeFile(tmpFile, data);
     tmpCreated = true;
     // meta 先落盘：一旦正文 rename 成功，就一定带着匹配的时间戳。
-    await writeFile(metaFile, JSON.stringify({ writtenAt: Date.now(), bytes: data.byteLength } satisfies CacheMeta));
+    metaStamp = { writtenAt: Date.now(), bytes: data.byteLength };
+    await writeFile(metaFile, JSON.stringify(metaStamp));
     metaWritten = true;
     await rename(tmpFile, finalFile);
     tmpCreated = false;
-    accountWrite(bucket, data.byteLength - previousSize);
-    scheduleEvict(kind);
+    // 记账 + 触发淘汰；已超限时等淘汰落地再返回（见 accountWriteAndEvict）
+    await accountWriteAndEvict(bucket, data.byteLength - previousSize);
   } catch {
-    // 写入失败：清掉临时文件与刚写出的 meta，避免半截内容被当命中或误导 TTL 判定
+    // 写入失败：清掉临时文件；meta 只在「确实是本次写出且正文不存在」时才清理，
+    // 否则会删掉并发写者刚写好的 TTL 依据（见 dropMetaIfOrphaned）
     if (tmpCreated) await unlink(tmpFile).catch(() => {});
-    if (metaWritten) await unlink(metaFile).catch(() => {});
+    if (metaWritten && metaStamp) await dropMetaIfOrphaned(metaFile, finalFile, metaStamp);
   }
 }
 
@@ -605,6 +760,12 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
  *
  * 与 putCachedSegment 共用同一套「tmp + rename 原子替换」语义：读者只会看到完整文件。
  * 超过单条目上限或空响应时放弃缓存并清理临时文件，不影响调用方的播放。
+ *
+ * **本函数永不抛出**（调用方是后台预取，没有谁接得住异常）：所有失败只记一条 console.warn。
+ * 关键点是写流必须有 `'error'` 监听——Node 的可写流 emit('error') 时若无人监听会变成
+ * uncaughtException，磁盘满/权限/路径消失时直接整进程退出（实测 exit=7，docker
+ * restart:unless-stopped 下等于「全站用户一起掉线 + 预热与内存缓存全丢」）。
+ * `ws.end(cb)` 的 cb 只覆盖 finish 路径，接不住 open/write 阶段的 error。
  */
 export async function putCachedSegmentFromStream(
   url: string,
@@ -623,6 +784,7 @@ export async function putCachedSegmentFromStream(
   let written = 0;
   let previousSize = 0;
   let metaWritten = false;
+  let metaStamp: CacheMeta | null = null;
   try {
     await mkdir(dirPath, { recursive: true });
     try {
@@ -630,40 +792,61 @@ export async function putCachedSegmentFromStream(
     } catch { /* 首次写入 */ }
 
     const ws = createWriteStream(tmpFile);
+    // 必须有 error 监听：无人监听的 'error' 会冒泡成 uncaughtException（进程退出）
+    let wsError: Error | null = null;
+    const onWsError = (err: Error): void => { wsError = err; };
+    ws.on('error', onWsError);
     const reader = body.getReader();
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (wsError) throw wsError;
         if (!value || value.byteLength === 0) continue;
         written += value.byteLength;
         if (written > bucket.maxEntryBytes) {
           await reader.cancel().catch(() => {});
           throw new Error('响应体超过单条目上限，放弃缓存');
         }
-        // 背压：内核缓冲区满时等 drain，避免把整片堆在用户态内存里
+        // 背压：内核缓冲区满时等 drain，避免把整片堆在用户态内存里。
+        // 等待必须**同时**监听 'error'：写流被销毁后 drain 永不到来，只等 drain 会永久挂起。
         if (!ws.write(value)) {
-          await new Promise<void>((resolve) => ws.once('drain', () => resolve()));
+          await new Promise<void>((resolve) => {
+            const settle = (): void => {
+              ws.off('drain', settle);
+              ws.off('error', settle);
+              resolve();
+            };
+            ws.once('drain', settle);
+            ws.once('error', settle);
+          });
         }
+        if (wsError) throw wsError;
       }
+      if (wsError) throw wsError;
       await new Promise<void>((resolve, reject) => {
         ws.end((err?: Error | null) => (err ? reject(err) : resolve()));
       });
+      // end 回调只覆盖 finish 路径，error 可能在此之前已经发生
+      if (wsError) throw wsError;
     } catch (err) {
       ws.destroy();
       throw err;
     }
     if (written === 0) throw new Error('空响应不缓存');
 
-    await writeFile(metaFile, JSON.stringify({ writtenAt: Date.now(), bytes: written } satisfies CacheMeta));
+    metaStamp = { writtenAt: Date.now(), bytes: written };
+    await writeFile(metaFile, JSON.stringify(metaStamp));
     metaWritten = true;
     await rename(tmpFile, finalFile);
-    accountWrite(bucket, written - previousSize);
-    scheduleEvict(kind);
-  } catch {
+    // 记账 + 触发淘汰；已超限时等淘汰落地再返回（见 accountWriteAndEvict）
+    await accountWriteAndEvict(bucket, written - previousSize);
+  } catch (err) {
+    // 无论走到哪个失败分支，都不许留下 .tmp（否则会积成磁盘垃圾，只在 scanTotal 里按
+    // 10 分钟年龄清理），也不许动别人刚写好的 meta。
     await unlink(tmpFile).catch(() => {});
-    // 只清理本次写出的 meta：旧正文还在时不能把它唯一的 TTL 依据删掉
-    if (metaWritten) await unlink(metaFile).catch(() => {});
+    if (metaWritten && metaStamp) await dropMetaIfOrphaned(metaFile, finalFile, metaStamp);
+    console.warn('[segment-cache] 流式写缓存失败，已放弃本次缓存:', url, err);
   }
 }
 
@@ -752,17 +935,21 @@ async function bucketStats(kind: CacheKind, enabled: boolean): Promise<BucketSta
   const bucket = bucketOf(kind);
   const dirPath = bucket.dir();
   let files = 0;
-  let bytes = 0;
-  try {
-    for (const name of await readdir(dirPath)) {
-      if (!name.endsWith('.bin')) continue;
-      files += 1;
-      try {
-        bytes += (await stat(path.join(dirPath, name))).size;
-      } catch { /* 忽略 */ }
-    }
-  } catch { /* 目录还不存在 */ }
-  getGlobals().buckets[kind].totalBytes = bytes;
+  // 走 withScanAccounting：扫描窗口内完成的写入先挂 pendingBytes，扫完补回，
+  // 不再像原来那样直接覆盖 totalBytes（那会把这部分增量丢掉，N8）。
+  const bytes = await withScanAccounting(kind, async () => {
+    let sum = 0;
+    try {
+      for (const name of await readdir(dirPath)) {
+        if (!name.endsWith('.bin')) continue;
+        files += 1;
+        try {
+          sum += (await stat(path.join(dirPath, name))).size;
+        } catch { /* 忽略 */ }
+      }
+    } catch { /* 目录还不存在 */ }
+    return sum;
+  });
   return { enabled, files, bytes, maxBytes: bucket.maxBytes, ttlMs: bucket.ttlMs, dir: dirPath };
 }
 

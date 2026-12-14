@@ -459,3 +459,68 @@ describe('容量保护', () => {
     );
   });
 });
+
+/**
+ * 软死线部分结果（C8）。
+ *
+ * 原来 `writeCache` 的 `effectiveTtl = Math.max(ttlMs, remaining)` 会让「慢源抖动产出的
+ * 残缺列表」继承预热写入的 1800s，分类页可能 30 分钟只有残缺内容。修好后：
+ * 1. partial 不覆盖已有的完整条目；
+ * 2. 无旧条目时 TTL ≤ 20s；
+ * 3. 绝不参与 Math.max(prev.remaining)。
+ */
+describe('部分结果（partial）的缓存语义', () => {
+  /** 造一个「部分结果」 */
+  function partialOf(title = '部分影片') {
+    return { ...resultOf(title), partial: true };
+  }
+
+  it('partial 不覆盖已有的完整条目（宁可保留旧的完整内容）', async () => {
+    mockAggregateList.mockImplementationOnce(async () => resultOf('完整影片'));
+    const first = await aggregateListCached(SOURCES, { categoryId: 'movie', page: 1 });
+    // 完整结果不带 partial 字段（可选字段，TVBox/发现页零影响）
+    expect(first.partial).toBeUndefined();
+
+    // 第二次回源只拿到部分结果，且强制刷新（nocache=1 语义）
+    mockAggregateList.mockImplementationOnce(async () => partialOf('部分影片'));
+    const second = await aggregateListCached(SOURCES, { categoryId: 'movie', page: 1 }, { noCache: true });
+    expect(second.partial).toBe(true);
+    expect(second.cache.partial).toBe(true);
+
+    // 缓存里仍是完整那份（不许回源，也不许变成残缺内容）
+    const hit = await aggregateListCached(SOURCES, { categoryId: 'movie', page: 1 });
+    expect(hit.cache.status).toBe('HIT');
+    expect(hit.items[0].title).toBe('完整影片');
+    expect(hit.cache.partial).toBe(false);
+  });
+
+  it('无旧条目时 partial 只缓存 20 秒，且不继承更长的 TTL', async () => {
+    mockAggregateList.mockImplementationOnce(async () => partialOf());
+    // 显式传一个长 TTL（等价于预热写入 1800s）：partial 仍必须被压到 20s
+    const first = await aggregateListCached(
+      SOURCES,
+      { categoryId: 'tv', page: 1 },
+      { ttlSeconds: 1800 }
+    );
+    expect(first.partial).toBe(true);
+
+    nowMs += 19_000;
+    const stillHit = await aggregateListCached(SOURCES, { categoryId: 'tv', page: 1 });
+    expect(stillHit.cache.status).toBe('HIT');
+
+    nowMs += 2_000; // 累计 21s > 20s
+    const expired = await aggregateListCached(SOURCES, { categoryId: 'tv', page: 1 });
+    expect(expired.cache.status).toBe('MISS');
+  });
+
+  it('完整结果照旧继承更长的剩余 TTL（不影响原有行为）', async () => {
+    await aggregateListCached(SOURCES, { categoryId: 'anime', page: 1 }, { ttlSeconds: 1800 });
+    nowMs += 1_000;
+    const refreshed = await aggregateListCached(SOURCES, { categoryId: 'anime', page: 1 }, { noCache: true });
+    expect(refreshed.partial).toBeUndefined();
+
+    nowMs += 1_700_000; // 仍在一个 1800s 窗口内
+    const hit = await aggregateListCached(SOURCES, { categoryId: 'anime', page: 1 });
+    expect(hit.cache.status).toBe('HIT');
+  });
+});

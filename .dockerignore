@@ -14,6 +14,11 @@ tsconfig.tsbuildinfo
 .env*.local
 *.log
 
+# 运行时缓存（服务端分片/图片缓存）：由容器卷挂载，绝不进构建上下文。
+# 不排除的话 `COPY . .` 会把构建机上的几百 MB 陈旧分片带进 builder 层，
+# 再经 output file tracing 进入 .next/standalone（实测 487MB / 1215 个文件）。
+.cache
+
 # 文档与编排文件（不参与镜像构建）
 Dockerfile
 docker-compose.yml

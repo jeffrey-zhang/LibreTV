@@ -157,6 +157,15 @@
     cat: 'all',          // 'all' | 一级 id | 二级 id
     time: 'all',         // 时间档 id（普通分类）或年份档 id（目录型分类）
     page: 1, loading: false, done: false,
+    /**
+     * 请求代次：每次 reset() +1。在途请求各自记住出发时的代次，回来时若代次已变
+     * 就整条丢弃（不碰 DOM / state.seen / state.done / 状态栏 / saveState）。
+     * 没有它时：切分类先 reset() 清空 grid，旧分类的响应随后把旧条目追加进来，
+     * 于是「B 的标题 + A 的内容」，且 seen 被污染后新分类的真实条目会被误去重。
+     */
+    gen: 0,
+    /** 当前持有 loading 的代次：只用来挡「同一代内的重复请求」，跨代必须放行 */
+    loadingGen: -1,
     items: [], seen: {},
     groups: [], times: [], catalogTimes: [], legacy: {},
     sources: [], enabled: {},
@@ -331,7 +340,9 @@
   }
 
   function selectCat(id){
-    if (state.cat === id) return;
+    // 同一分类再点一次：内容已经在就直接返回；但「空/失败」时必须放行，
+    // 否则一旦某次请求卡住或失败，用户再点一次也无法自愈（只能翻页或刷新）。
+    if (state.cat === id && state.done && state.items.length) return;
     state.cat = id;
     state.time = 'all';
     reset();
@@ -340,6 +351,11 @@
   }
 
   function reset(){
+    // 作废所有在途请求：旧响应回来时会发现代次变了，整条丢弃
+    state.gen += 1;
+    // 在途请求不再拥有 UI —— 新一代的 load() 必须能真的发出请求
+    state.loading = false;
+    state.loadingGen = -1;
     state.page = 1; state.done = false; state.items = []; state.seen = {};
     grid.innerHTML = ''; emptyEl.style.display = 'none'; moreEl.style.display = 'none';
   }
@@ -394,8 +410,13 @@
    *   普通切分类/翻页**不要**传，保留 HTTP 缓存带来的收益。
    */
   function load(forceRefresh){
-    if (state.loading) return Promise.resolve();
+    // 捕获本次请求的代次（reset() 会把它 +1，于是所有在途旧请求自动作废）
+    var gen = state.gen;
+    // 只在「同一代内」防抖：原来无条件 `if (state.loading) return` 会把切分类后的
+    // 新请求直接丢掉（旧请求还挂着 loading），这才是「切分类显示旧内容」的起点。
+    if (state.loading && state.loadingGen === gen) return Promise.resolve();
     state.loading = true;
+    state.loadingGen = gen;
     moreEl.style.display = 'none';
 
     var query = new URLSearchParams();
@@ -426,6 +447,9 @@
 
     setStatus('<span class="spin"></span>加载中…');
     return api('/api/discover/list?' + query.toString()).then(function(data){
+      // 过期响应（用户已经切了分类/时间档/片源）：什么都不许碰——
+      // 不碰 grid、不碰 state.seen、不碰 state.done、不写状态栏、不 saveState。
+      if (gen !== state.gen) return -1;
       var items = data.items || [];
       // 跨页去重键与服务端合并键一致（标题|年份），否则同名不同年的片子会被误删
       var fresh = items.filter(function(it){
@@ -453,12 +477,20 @@
       moreEl.style.display = state.done ? 'none' : 'flex';
       return fresh.length;
     }).catch(function(e){
+      // 过期请求的错误同样不许写 UI（否则会把新分类的状态栏改成「加载失败」）
+      if (gen !== state.gen) return -1;
       setStatus('加载失败：' + e.message);
       state.done = true;
       moreEl.style.display = 'none';
+      return -1;
     }).then(function(result){
-      state.loading = false;
-      saveState();
+      // 只由「当前代」释放 loading 并落盘状态：
+      // 旧请求收尾若清了 loading，会与新一代的 loading 抢写（表现为重复请求）；
+      // saveState() 还会把 B 的 cat 配上 A 的 page。
+      if (gen === state.gen) {
+        state.loading = false;
+        saveState();
+      }
       return result;
     });
   }

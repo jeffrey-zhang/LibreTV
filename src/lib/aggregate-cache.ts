@@ -45,6 +45,11 @@ export interface AggregateListResult {
   items: AggregatedItem[];
   page: number;
   pageCount: number;
+  /**
+   * 是否为「软死线到点」的部分结果（慢源的条目缺着）。
+   * 可选字段：TVBox / 发现页只解构 items/page/pageCount，加它零影响。
+   */
+  partial?: boolean;
 }
 
 /** 缓存命中状态，会以 `X-Cache` 响应头暴露出去，便于线上验证 */
@@ -57,6 +62,8 @@ export interface AggregateCacheMeta {
   ageSeconds: number;
   /** 本次请求生效的 TTL（秒）；0 = 缓存被关闭 */
   ttlSeconds: number;
+  /** 本次内容是否为部分结果（软死线到点）。路由据此打 `X-Cache-Partial: 1` */
+  partial: boolean;
   /** 本次请求的缓存 key（调试用，不进响应头） */
   key: string;
 }
@@ -248,10 +255,37 @@ function evict(now: number): void {
   }
 }
 
-/** 写缓存：只有成功结果才写，ttlMs <= 0 时整体关闭 */
+/**
+ * 部分结果（软死线到点）的 TTL 上限：20 秒。
+ *
+ * 部分结果缺的是慢源的条目（合并后可能只有正常的 1/3）。它必须尽快被完整的重刷覆盖，
+ * 但也不能完全不缓存——同一瞬间多个客户端同时打开发现页时，singleflight 之外的
+ * 后续请求仍可复用这 20 秒的窗口。
+ */
+const PARTIAL_TTL_MS = 20_000;
+
+/**
+ * 写缓存：只有成功结果才写，ttlMs <= 0 时整体关闭。
+ *
+ * partial 分支与普通分支有两条关键差异（C8）：
+ * 1. **不参与 `Math.max(prev.remaining)`**：那条规则是为了「用户带 nocache=1 调试一次，
+ *    不该把预热写入的 1800s 降级成 90s」，但部分结果若继承 1800s，一次慢源抖动产出的
+ *    残缺列表就会被钉在缓存里最长半小时（分类页 30 分钟只有残缺内容）。
+ * 2. **已存在非 partial 条目不覆盖**：宁可保留旧的完整内容（哪怕已接近过期），
+ *    也不要拿残缺内容顶掉它。
+ */
 function writeCache(key: string, value: AggregateListResult, ttlMs: number, now: number): void {
   if (ttlMs <= 0) return;
   if (store.size >= MAX_CACHE_ENTRIES) evict(now);
+  if (value.partial) {
+    const prev = store.get(key);
+    // 已有完整条目：本次的部分结果只在内存里用，不落缓存（保留旧的完整内容）
+    if (prev && !prev.value.partial && now < prev.expiresAt) return;
+    const partialTtl = Math.min(ttlMs, PARTIAL_TTL_MS);
+    if (partialTtl <= 0) return;
+    store.set(key, { value: cloneResult(value), expiresAt: now + partialTtl, storedAt: now });
+    return;
+  }
   // 已有条目的剩余 TTL 更长时沿用（如预热写入的 1800s）：
   // 用户带 ?nocache=1 调试一次，不该把预热成果降级成默认 90s，否则下一轮预热前一直 MISS。
   const prev = store.get(key);
@@ -301,7 +335,10 @@ export async function aggregateListCached(
   // 本次生效 TTL 为 0（DISCOVER_CACHE_TTL=0 或显式 ttlSeconds=0）：直接回源，不读不写也不进 in-flight 表
   if (ttlMs <= 0) {
     const value = await aggregateList(sources, options);
-    return { ...value, cache: { status: 'MISS', ageSeconds: 0, ttlSeconds: 0, key } };
+    return {
+      ...value,
+      cache: { status: 'MISS', ageSeconds: 0, ttlSeconds: 0, partial: value.partial === true, key },
+    };
   }
 
   if (!noCache) {
@@ -309,7 +346,13 @@ export async function aggregateListCached(
     if (hit) {
       return {
         ...hit.value,
-        cache: { status: 'HIT', ageSeconds: hit.ageSeconds, ttlSeconds, key },
+        cache: {
+          status: 'HIT',
+          ageSeconds: hit.ageSeconds,
+          ttlSeconds,
+          partial: hit.value.partial === true,
+          key,
+        },
       };
     }
   }
@@ -323,7 +366,10 @@ export async function aggregateListCached(
       // 在途请求过多（异常流量/上游极慢）：本次直接回源，不挤进表里加剧拥塞
       const value = await aggregateList(sources, options);
       writeCache(key, value, ttlMs, Date.now());
-      return { ...value, cache: { status: 'MISS', ageSeconds: 0, ttlSeconds, key } };
+      return {
+        ...value,
+        cache: { status: 'MISS', ageSeconds: 0, ttlSeconds, partial: value.partial === true, key },
+      };
     }
     task = (async () => {
       // 只有 resolve 才走到 writeCache：抛错时不会留下「错误内容缓存」
@@ -348,6 +394,12 @@ export async function aggregateListCached(
   // 跟随者复用 leader 的结果，不谎报 MISS（否则 X-Cache 观测会误导排障）
   return {
     ...value,
-    cache: { status: joined ? 'HIT' : 'MISS', ageSeconds: 0, ttlSeconds, key },
+    cache: {
+      status: joined ? 'HIT' : 'MISS',
+      ageSeconds: 0,
+      ttlSeconds,
+      partial: value.partial === true,
+      key,
+    },
   };
 }

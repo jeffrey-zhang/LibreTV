@@ -223,7 +223,7 @@ export async function GET(req: Request) {
   // 缓存头：TVBox 用 OkHttp，默认不读 Cache-Control，加了无害；
   // 真正省时间的是服务端缓存（对它同样生效），ETag/304 则给支持条件请求的客户端分支用。
   // 可见性跟部署形态走：配了口令 → private（共享缓存不得跨客户端复用），免密 → public。
-  return jsonResponseWithCache(
+  const res = jsonResponseWithCache(
     req,
     {
       code: 1,
@@ -234,6 +234,8 @@ export async function GET(req: Request) {
       total: list.length,
       class: wd ? [] : classList(),
       list,
+      // 软死线到点的部分结果：TVBox 忽略未知字段，安全；同时给 X-Cache-Partial 便于排障
+      ...(cache.partial ? { partial: true } : {}),
     },
     {
       ttlSeconds: cache.ttlSeconds,
@@ -242,4 +244,6 @@ export async function GET(req: Request) {
       visibility: resolveCacheVisibility(),
     }
   );
+  if (cache.partial) res.headers.set('X-Cache-Partial', '1');
+  return res;
 }

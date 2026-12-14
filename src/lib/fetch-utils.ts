@@ -143,6 +143,57 @@ export async function fetchWithSafeRedirects(
   });
 }
 
+/** 响应体进度看门狗的句柄：`kick()` 续期，`stop()` 收尾（幂等） */
+export interface BodyProgressWatcher {
+  /** 收到一块数据时调用：把「无进展」计时器重置为 idleMs */
+  kick: () => void;
+  /** 结束/取消时调用：清理计时器，之后不再 abort（幂等） */
+  stop: () => void;
+}
+
+/**
+ * 响应体「无进展」看门狗。
+ *
+ * 为什么不能用 `AbortSignal.timeout` 做响应体死线：那个计时器拿到响应头后**不会清除**，
+ * 到点掐断的是正在流动的 body。采集站单连接限速 200~250KB/s 时，2MB 分片要 8~10s，
+ * 于是「越是想靠代理救的慢源，越容易被自己的超时切断」（实测 REQUEST_TIMEOUT=1500 时
+ * 一个 23MB 的 Range 请求在 1.511s 被切断，只发出 358,948 字节）。
+ *
+ * 语义：只要还在持续吐数据就不断续期，连续 idleMs 一个字节都没收到才 `controller.abort()`。
+ * 慢但健康的连接不受影响，真正挂死的连接仍会被回收。
+ * 定时器 unref()：后台预取/短命脚本不该被看门狗挂住进程。
+ */
+export function watchBodyProgress(controller: AbortController, idleMs: number): BodyProgressWatcher {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+
+  const arm = (): void => {
+    timer = setTimeout(() => {
+      timer = null;
+      // stop() 之后到期的计时器不许再动手（调用方已经认定这次传输结束）
+      if (!stopped) controller.abort();
+    }, idleMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+
+  arm();
+
+  return {
+    kick(): void {
+      if (stopped) return;
+      if (timer) clearTimeout(timer);
+      arm();
+    },
+    stop(): void {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 export async function fetchUpstream(url: string, options: FetchOptions = {}): Promise<Response> {
   return (await fetchUpstreamWithMeta(url, options)).res;
 }

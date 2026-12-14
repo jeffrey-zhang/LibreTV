@@ -102,9 +102,19 @@ export async function GET(req: Request): Promise<NextResponse> {
   });
 
   // 缓存头：TTL 内浏览器直接用本地副本；ETag 让过期后的回访只付 304 的代价
-  return jsonResponseWithCache(
+  const res = jsonResponseWithCache(
     req,
-    { items: list, page, pageCount, total: list.length },
+    {
+      items: list,
+      page,
+      pageCount,
+      total: list.length,
+      // 软死线到点返回的残缺列表要能被识别：TVBox/发现页忽略未知字段，安全；
+      // 响应头另给 X-Cache-Partial 便于线上用 curl 一眼看出
+      ...(cache.partial ? { partial: true } : {}),
+    },
     { ttlSeconds: cache.ttlSeconds, status: cache.status, ageSeconds: cache.ageSeconds }
   );
+  if (cache.partial) res.headers.set('X-Cache-Partial', '1');
+  return res;
 }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchUpstream } from './fetch-utils';
+import { fetchUpstream, watchBodyProgress } from './fetch-utils';
 
 /**
  * 安全跳转测试：mock 全局 fetch，验证 302 跳转到内网地址会被拒绝，
@@ -126,5 +126,59 @@ describe('fetchUpstream 安全跳转', () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(err)));
     const thrown = await rejection(fetchUpstream(PUBLIC_URL));
     expect(thrown).toBe(err);
+  });
+});
+
+/**
+ * 响应体「无进展」看门狗。
+ *
+ * 语义必须是「连续 idleMs 没有新字节才中止」，而不是「整条响应超过 idleMs」——
+ * 后者会把慢但健康的下载掐断（REQUEST_TIMEOUT=1500 时 23MB 的 Range 请求只发出
+ * 358,948 字节就是这个原因）。
+ */
+describe('watchBodyProgress', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('持续 kick 时不中止：总时长可以远超 idleMs', () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watcher = watchBodyProgress(controller, 100);
+
+    // 每 80ms 收到一块，累计 400ms（是 idleMs 的 4 倍）——健康慢源不该被切断
+    for (let i = 0; i < 5; i += 1) {
+      vi.advanceTimersByTime(80);
+      watcher.kick();
+    }
+    expect(controller.signal.aborted).toBe(false);
+
+    // 停止 kick 后，超过 idleMs 才中止
+    vi.advanceTimersByTime(99);
+    expect(controller.signal.aborted).toBe(false);
+    vi.advanceTimersByTime(2);
+    expect(controller.signal.aborted).toBe(true);
+    watcher.stop();
+  });
+
+  it('完全不 kick 时到点 abort', () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watcher = watchBodyProgress(controller, 50);
+    vi.advanceTimersByTime(49);
+    expect(controller.signal.aborted).toBe(false);
+    vi.advanceTimersByTime(2);
+    expect(controller.signal.aborted).toBe(true);
+    watcher.stop();
+  });
+
+  it('stop() 之后不再 abort，且可重复调用', () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watcher = watchBodyProgress(controller, 30);
+    watcher.stop();
+    watcher.stop();
+    vi.advanceTimersByTime(10_000);
+    expect(controller.signal.aborted).toBe(false);
   });
 });

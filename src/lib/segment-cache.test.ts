@@ -1,4 +1,6 @@
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +15,23 @@ import {
   joinSegmentFetch,
   kindOf,
   putCachedSegment,
+  putCachedSegmentFromStream,
 } from './segment-cache';
+
+/**
+ * 写流与 rename 必须可控：C3（写流无 error 监听 → uncaughtException → 进程退出）与
+ * C10（失败路径删掉并发写者的 meta → 条目永不过期）都无法用真实文件系统稳定复现。
+ * 只包一层 spy，默认行为仍是真实的 fs 实现，其他用例不受影响。
+ */
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, createWriteStream: vi.fn(actual.createWriteStream) };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rename: vi.fn(actual.rename) };
+});
 
 /** 一个独立于真实部署目录的临时缓存根，测试之间互不干扰 */
 let root = '';
@@ -170,7 +188,10 @@ describe('图片桶 · 单条上限与 TTL', () => {
   });
 
   it('图片 TTL 独立生效：图片过期时同一时刻写入的分片仍可命中', async () => {
-    process.env.SERVER_IMAGE_CACHE_TTL_MS = '20';
+    // TTL 从 20ms 放宽到 200ms、等待从 60ms 放宽到 350ms：这条用例原本是 flaky 的——
+    // 它把 TTL 设成 20ms 后立刻读，而真实磁盘写入偶尔就要超过 20ms（CI 上更明显），
+    // 于是「刚写完的图片」在第一次断言时就已经过期。语义（图片过期 / 分片仍命中）不变。
+    process.env.SERVER_IMAGE_CACHE_TTL_MS = '200';
     process.env.SERVER_CACHE_TTL_MS = '0'; // 分片永不过期
     const img = 'https://cdn.example.com/cover/ttl.jpg';
     const seg = 'https://cdn.example.com/movie/ttl.ts';
@@ -179,7 +200,7 @@ describe('图片桶 · 单条上限与 TTL', () => {
     await putCachedSegment(seg, Buffer.from('seg-bytes'));
     expect(await getCachedSegment(img)).not.toBeNull();
 
-    await sleep(60);
+    await sleep(350);
     expect(await getCachedSegment(img)).toBeNull();
     expect(await getCachedSegment(seg)).not.toBeNull();
   });
@@ -230,5 +251,124 @@ describe('joinSegmentFetch · 流式 singleflight 兜底', () => {
     await Promise.resolve();
     expect(settled).toHaveBeenCalledTimes(1);
     expect(joinSegmentFetch(url).leader).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 写入路径的健壮性（C3 / C10）与调用方保险（expectedBytes）
+// ---------------------------------------------------------------------------
+
+/** 一个 body：吐 n 块固定内容后关闭 */
+function bodyOf(chunks: number, size = 1024): ReadableStream<Uint8Array> {
+  let sent = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= chunks) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(size).fill(sent % 251));
+      sent += 1;
+    },
+  });
+}
+
+/**
+ * 造一个「写入即失败」的假写流：模拟 EISDIR / EACCES / ENOSPC 这类打开或写入失败。
+ *
+ * error 派发两次：
+ * - 同步一次：让用例不依赖 nextTick 时序（真实写流的 open 阶段失败也是紧接着就报）；
+ * - nextTick 一次：与真实 Writable 的 errorOrDestroy 一致。**这一发是 C3 的判据**——
+ *   修复前没有任何 'error' 监听，这一发就是 uncaughtException（进程退出）。
+ */
+function failingWriteStream(message: string): ReturnType<typeof createWriteStream> {
+  const ws = new Writable({
+    write(_chunk, _enc, cb) {
+      cb(new Error(message));
+    },
+  }) as unknown as ReturnType<typeof createWriteStream>;
+  const write = ws.write.bind(ws);
+  (ws as unknown as { write: typeof ws.write }).write = ((chunk: unknown, ...rest: unknown[]) => {
+    const ok = write(chunk as never, ...(rest as never[]));
+    process.nextTick(() => ws.emit('error', new Error(message)));
+    ws.emit('error', new Error(message));
+    return ok;
+  }) as typeof ws.write;
+  return ws;
+}
+
+describe('putCachedSegmentFromStream · 写流错误（C3）', () => {
+  it('写流 emit(error) 时不产生 uncaughtException、不留 .tmp/.bin/.meta，且不抛出', async () => {
+    const url = 'https://cdn.example.com/broken/write.ts';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(createWriteStream).mockImplementationOnce(() => failingWriteStream('EISDIR: illegal operation on a directory'));
+
+    // 调用方是后台预取：这个 Promise 永远不该 reject（reject 会变成 unhandledRejection）
+    await expect(putCachedSegmentFromStream(url, bodyOf(3))).resolves.toBeUndefined();
+
+    expect(await getCachedSegment(url)).toBeNull();
+    const files = await readdir(process.env.SERVER_CACHE_DIR!).catch(() => [] as string[]);
+    expect(files.filter((n) => n.endsWith('.tmp'))).toHaveLength(0);
+    expect(files.filter((n) => n.endsWith('.bin'))).toHaveLength(0);
+    expect(files.filter((n) => n.endsWith('.meta'))).toHaveLength(0);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('写流正常时照常落盘（错误处理没把正常路径一起废掉）', async () => {
+    const url = 'https://cdn.example.com/ok/write.ts';
+    await putCachedSegmentFromStream(url, bodyOf(3));
+    const cached = await getCachedSegment(url);
+    expect(cached).not.toBeNull();
+    expect(cached!.byteLength).toBe(3 * 1024);
+  });
+});
+
+describe('写入失败时的 meta 归属（C10）', () => {
+  it('并发 A 成功 / B 的 rename 失败 → A 的 .meta 存活且 TTL 仍生效', async () => {
+    // TTL 设短：若 meta 被误删，条目会退化成「永不过期」，下面的过期断言就会失败
+    process.env.SERVER_CACHE_TTL_MS = '80';
+    const url = 'https://cdn.example.com/movie/concurrent.ts';
+    const dir = process.env.SERVER_CACHE_DIR!;
+
+    // A：完整写入
+    await putCachedSegment(url, Buffer.alloc(1000, 1));
+    expect((await readdir(dir)).filter((n) => n.endsWith('.meta'))).toHaveLength(1);
+
+    // B：同 URL 并发写入，rename 失败（ENOSPC / EACCES / EXDEV）
+    vi.mocked(rename).mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    await putCachedSegment(url, Buffer.alloc(1000, 2));
+
+    // 失败路径不许删掉「有正文」条目的 meta
+    const metas = (await readdir(dir)).filter((n) => n.endsWith('.meta'));
+    expect(metas).toHaveLength(1);
+    expect((await readdir(dir)).filter((n) => n.endsWith('.tmp'))).toHaveLength(0);
+
+    // TTL 仍在工作：过期后必须 MISS（不是「永不过期」）
+    await sleep(150);
+    expect(await getCachedSegment(url)).toBeNull();
+  });
+
+  it('首次写入失败（正文不存在）时孤儿 meta 会被清掉', async () => {
+    const url = 'https://cdn.example.com/movie/orphan.ts';
+    const dir = process.env.SERVER_CACHE_DIR!;
+    vi.mocked(rename).mockRejectedValueOnce(new Error('EACCES: permission denied'));
+    await putCachedSegment(url, Buffer.alloc(512, 9));
+    const files = await readdir(dir).catch(() => [] as string[]);
+    expect(files.filter((n) => n.endsWith('.bin'))).toHaveLength(0);
+    expect(files.filter((n) => n.endsWith('.meta'))).toHaveLength(0);
+    expect(files.filter((n) => n.endsWith('.tmp'))).toHaveLength(0);
+  });
+});
+
+describe('putCachedSegment · expectedBytes 保险', () => {
+  it('字节数不符时放弃写入（防止把半截内容当完整文件落盘）', async () => {
+    const url = 'https://cdn.example.com/movie/half.ts';
+    await putCachedSegment(url, Buffer.alloc(1000, 1), 2000);
+    expect(await getCachedSegment(url)).toBeNull();
+
+    // 相符时正常写入（不能因为加了保险就把正常路径废掉）
+    await putCachedSegment(url, Buffer.alloc(1000, 1), 1000);
+    expect(await getCachedSegment(url)).not.toBeNull();
   });
 });

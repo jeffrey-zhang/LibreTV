@@ -203,7 +203,11 @@ export function resolveCategoryTypeIds(
  * 拉取（并缓存）某个采集站的 class 列表。
  * 用 `?ac=list`——实测所有采集站都支持，且无需额外参数即可拿到 class 数组。
  */
-async function fetchSourceClasses(source: SourceConfig, timeoutMs: number): Promise<SourceClass[]> {
+async function fetchSourceClasses(
+  source: SourceConfig,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<SourceClass[]> {
   const cacheKey = `tvbox:classes:${source.url}`;
   const cached = getCache<SourceClass[]>(cacheKey);
   if (cached) return cached;
@@ -213,7 +217,7 @@ async function fetchSourceClasses(source: SourceConfig, timeoutMs: number): Prom
   const query = new URLSearchParams({ ac: 'list' }).toString();
   // 走 host-gate：同一采集站的多个镜像域共用配额，避免搜索/聚合/预热同时打满被限流
   const res = await withHostLimit(source.url, () =>
-    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders() })
+    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders(), signal })
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const classes = parseSourceClasses(await res.json());
@@ -258,13 +262,14 @@ interface SourcePage {
 async function fetchSourcePage(
   source: SourceConfig,
   params: Record<string, string>,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<SourcePage> {
   const verdict = await checkSourceUrlAllowed(source.url);
   if (!verdict.ok) throw new Error(verdict.reason);
   const query = new URLSearchParams({ ac: 'videolist', ...params }).toString();
   const res = await withHostLimit(source.url, () =>
-    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders() })
+    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders(), signal })
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as { pagecount?: unknown };
@@ -319,6 +324,9 @@ interface PageTask {
  * 冷缓存首次访问的 TTFB 完全由最慢源决定（实测 1.3s~14s 不等）。
  * 软死线让「快源先出内容」，慢源的结果会在下次请求时命中缓存。
  *
+ * 到点返回的是**部分结果**：返回值会带 `partial: true`，让缓存层用短 TTL 落盘
+ * （否则残缺列表会被预热写入的 1800s 钉住半小时），并让预热器把它计为失败。
+ *
  * 0 = 关闭（退回等全部完成）。可用 AGGREGATE_SOFT_DEADLINE_MS 覆盖。
  */
 const SOFT_DEADLINE_MS = (() => {
@@ -371,7 +379,7 @@ export async function aggregateList(
     /** 后台任务（定时预热）：不更新「用户活动」时间戳，且会被用户请求让路 */
     background?: boolean;
   }
-): Promise<{ items: AggregatedItem[]; page: number; pageCount: number }> {
+): Promise<{ items: AggregatedItem[]; page: number; pageCount: number; partial?: boolean }> {
   const page = Math.max(1, Math.trunc(options.page ?? 1) || 1);
   const timeoutMs = options.timeoutMs ?? 9000;
   // 前台请求打点：预热器据此判断「最近有没有用户在等」，有就让路
@@ -411,19 +419,29 @@ export async function aggregateList(
    */
   const collected: SourcePage[] = [];
   const pipelines: Array<Promise<void>> = [];
+  /**
+   * 软死线到点后用来中止仍在跑的 pipeline。
+   *
+   * 软死线原来只是「不等」，未完成的请求继续跑到 timeoutMs（默认 9s），结果写进一个
+   * 没人再读的 collected 数组：纯浪费上游带宽，还继续占着该 host 的并发名额，
+   * 与用户的下一次请求抢闸门。到点 abort 掉，名额与带宽立刻归还。
+   * SOFT_DEADLINE_MS=0（关闭软死线）时不建 controller，行为与原来完全一致。
+   */
+  const deadlineController = SOFT_DEADLINE_MS > 0 ? new AbortController() : null;
+  const signal = deadlineController?.signal;
 
   if (categoryId && !wd) {
     for (const source of sources) {
       pipelines.push(
         (async () => {
-          const classes = await fetchSourceClasses(source, timeoutMs);
+          const classes = await fetchSourceClasses(source, timeoutMs, signal);
           const typeIds = resolveCategoryTypeIds(classes, categoryId, { page });
           if (typeIds.length === 0) return;
           const pages = await Promise.all(
             typeIds.map((typeId) => {
               const params: Record<string, string> = { t: typeId, pg: String(page) };
               if (hours) params.h = hours;
-              return fetchSourcePage(source, params, timeoutMs);
+              return fetchSourcePage(source, params, timeoutMs, signal);
             })
           );
           collected.push(...pages);
@@ -437,7 +455,7 @@ export async function aggregateList(
     if (hours) params.h = hours;
     for (const source of sources) {
       pipelines.push(
-        fetchSourcePage(source, params, timeoutMs).then((result) => {
+        fetchSourcePage(source, params, timeoutMs, signal).then((result) => {
           collected.push(result);
         })
       );
@@ -448,18 +466,35 @@ export async function aggregateList(
     return { items: [], page, pageCount: 1 };
   }
 
+  /**
+   * 软死线竞速：用 race 的**胜者**直接判定「到点时是否已经全部完成」。
+   *
+   * 不要用「allSettled 的 .then 里置一个 settled 标志」那种写法：标志与 race 的结算
+   * 之间隔了两个微任务跳，若所有 pipeline 恰好在 deadline 同一拍 settle，会误判成
+   * 部分结果（完整内容被打上 partial → 20s TTL + X-Cache-Partial: 1）。
+   * `all.then(() => 'all')` 只是给 race 造一个带标签的 promise，`all` 本身仍可 await。
+   */
   const all = Promise.allSettled(pipelines);
+  let partial = false;
   if (SOFT_DEADLINE_MS > 0) {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, SOFT_DEADLINE_MS);
+    const deadline = new Promise<'deadline'>((resolve) => {
+      timer = setTimeout(() => resolve('deadline'), SOFT_DEADLINE_MS);
       (timer as unknown as { unref?: () => void }).unref?.();
     });
-    await Promise.race([all, deadline]);
+    const winner = await Promise.race([all.then(() => 'all' as const), deadline]);
     if (timer) clearTimeout(timer);
     // 到点但内容太少：说明上游普遍慢，继续等（返回半空列表比等几秒更糟）
     const collectedItems = collected.reduce((sum, p) => sum + p.items.length, 0);
-    if (collectedItems < MIN_EARLY_ITEMS) await all;
+    if (collectedItems < MIN_EARLY_ITEMS) {
+      await all;
+    } else if (winner === 'deadline') {
+      // 软死线命中：本次返回的是**部分结果**（慢源的条目缺着）。标记出来让缓存层
+      // 用短 TTL 落盘、让路由打 X-Cache-Partial、让预热器不计成功，
+      // 否则一次慢源抖动产出的残缺列表会被预热写入的 1800s 钉住半小时。
+      partial = true;
+      deadlineController?.abort();
+    }
   } else {
     await all;
   }
@@ -492,7 +527,9 @@ export async function aggregateList(
     String(b.time || '').localeCompare(String(a.time || ''))
   );
 
-  return { items, page, pageCount: Math.max(1, pageCount) };
+  return partial
+    ? { items, page, pageCount: Math.max(1, pageCount), partial: true }
+    : { items, page, pageCount: Math.max(1, pageCount) };
 }
 
 /** 聚合详情：把各家对应条目的线路并列出来 */
@@ -509,10 +546,14 @@ export async function aggregateDetail(
       const verdict = await checkSourceUrlAllowed(source.url);
       if (!verdict.ok) throw new Error(verdict.reason);
       const query = new URLSearchParams({ ac: 'videolist', ids: ref.vodId }).toString();
-      const res = await fetchUpstream(`${source.url}?${query}`, {
-        timeoutMs,
-        headers: cmsRequestHeaders(),
-      });
+      // 过 host 闸门（N6）：列表路径早就过了，详情路径原来没过。详情是「每次开影片都会走」
+      // 的链路，多用户叠加时对同一 host 的并发完全不受控，正好命中闸门注释想避免的场景。
+      const res = await withHostLimit(source.url, () =>
+        fetchUpstream(`${source.url}?${query}`, {
+          timeoutMs,
+          headers: cmsRequestHeaders(),
+        })
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const detail = parseDetail(await res.json(), source);
       return { source, detail };

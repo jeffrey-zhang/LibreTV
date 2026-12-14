@@ -335,3 +335,99 @@ describe('checkSourceUrlAllowed', () => {
     expect((await checkSourceUrlAllowed('not-a-url')).ok).toBe(false);
   });
 });
+
+/**
+ * 软死线部分结果（C8）。
+ *
+ * `SOFT_DEADLINE_MS` 是模块加载时求值的常量，所以这里必须 `vi.resetModules()` 后
+ * 重新 import 才能改到它——不能在测试里改 env 了事（那样改了也不生效）。
+ *
+ * 场景：2 个快源（各返回 3 个叶子 × 2 条 = 6 条，合计 12 条 ≥ MIN_EARLY_ITEMS）
+ * + 1 个永不返回的慢源。软死线到点时快源内容已够，`all` 仍未完成 → partial === true。
+ */
+describe('aggregateList · 软死线部分结果', () => {
+  afterEach(() => {
+    delete process.env.AGGREGATE_SOFT_DEADLINE_MS;
+    vi.resetModules();
+    vi.unstubAllGlobals();
+  });
+
+  /** 快源立刻返回，慢源永不返回 */
+  function installDeadlineMock(): void {
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('dl-slow')) {
+          // 模拟 10s 级慢源：软死线到点时仍未完成（信号中止这里不模拟，结果本来就没人读）
+          return new Promise<Response>(() => {});
+        }
+        if (url.includes('ac=list')) {
+          return Promise.resolve(
+            json({
+              code: 1,
+              class: [
+                { type_id: 1, type_name: '动作片' },
+                { type_id: 2, type_name: '喜剧片' },
+                { type_id: 3, type_name: '爱情片' },
+                { type_id: 4, type_name: '科幻片' },
+                { type_id: 5, type_name: '恐怖片' },
+                { type_id: 6, type_name: '剧情片' },
+              ],
+            })
+          );
+        }
+        // 每个叶子 2 条 → 每站 3 个叶子 × 2 = 6 条；标题带上站点前缀避免跨站合并
+        const host = /\/\/([^./]+)\./.exec(url)?.[1] ?? 'x';
+        const t = /[?&]t=(\d+)/.exec(url)?.[1] ?? '0';
+        return Promise.resolve(
+          json({
+            code: 1,
+            pagecount: 3,
+            list: [
+              { vod_id: `${t}1`, vod_name: `${host}-分类${t}甲`, vod_time: '2026-03-09 16:07:09' },
+              { vod_id: `${t}2`, vod_name: `${host}-分类${t}乙`, vod_time: '2026-03-01 10:00:00' },
+            ],
+          })
+        );
+      })
+    );
+  }
+
+  it('软死线到点且源慢 → partial === true', async () => {
+    process.env.AGGREGATE_SOFT_DEADLINE_MS = '150';
+    installDeadlineMock();
+    vi.resetModules();
+    const fresh = await import('./aggregate');
+    const sources = [
+      source('env_0', 'dl-fast1'),
+      source('env_1', 'dl-fast2'),
+      source('env_2', 'dl-slow'),
+    ];
+
+    const result = await fresh.aggregateList(sources, { categoryId: 'movie', page: 1 });
+    expect(result.partial).toBe(true);
+    // 快源的内容必须已经在结果里（部分结果而不是空结果）
+    expect(result.items.length).toBeGreaterThanOrEqual(12);
+    expect(result.items.some((item) => item.title.startsWith('dl-fast1'))).toBe(true);
+  });
+
+  it('所有源都及时完成时 partial 省略（不影响正常路径）', async () => {
+    process.env.AGGREGATE_SOFT_DEADLINE_MS = '5000';
+    installDeadlineMock();
+    vi.resetModules();
+    const fresh = await import('./aggregate');
+
+    const result = await fresh.aggregateList([source('env_0', 'dl-fast3')], {
+      categoryId: 'movie',
+      page: 1,
+    });
+    expect(result.partial).toBeUndefined();
+    expect(result.items.length).toBeGreaterThan(0);
+  });
+});

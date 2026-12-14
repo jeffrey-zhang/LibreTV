@@ -16,6 +16,17 @@ import { StreamingTransmuxer } from './mp4-transmuxer';
  */
 
 const DL_CACHE_NAME = 'libretv-dl-v1';
+/**
+ * 单个分片的「无进展」超时（毫秒）。
+ *
+ * 语义从「整链死线」改成「连续这么久一个字节都没收到才中止」：原来用
+ * `AbortSignal.timeout(20s)` 覆盖整个 body，5MB 分片在 200KB/s 的源上要 25s，
+ * 必然失败，而 MAX_SEGMENT_RETRIES=3 每次又从头开始 → 最坏耗 86s 后报「下载失败」。
+ * 慢但健康的源现在能正常下完，真正挂死的连接仍会被回收。
+ *
+ * 浏览器端**不能** import fetch-utils 的 watchBodyProgress：那个模块会拖入
+ * node:dns / ssrf 校验，打进前端包直接编译失败。所以这里就地实现一份等价逻辑。
+ */
 const SEGMENT_TIMEOUT_MS = 20_000;
 const MAX_SEGMENT_RETRIES = 3;
 
@@ -102,13 +113,60 @@ class SegmentFetchError extends Error {
 }
 
 async function fetchSegment(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
-  const res = await fetch(url, { signal: AbortSignal.any([AbortSignal.timeout(SEGMENT_TIMEOUT_MS), signal]), headers: { Accept: '*/*' } });
-  if (!res.ok) {
-    // 5xx / 408 / 429 多为源站抖动或限流，值得退避重试；其余 4xx 视为确定性缺失
-    const retryable = res.status >= 500 || res.status === 408 || res.status === 429;
-    throw new SegmentFetchError(`HTTP ${res.status}`, retryable);
+  /**
+   * 无进展看门狗（浏览器端就地实现，理由见 SEGMENT_TIMEOUT_MS 注释）。
+   * 调用方传入的 signal（任务取消/暂停）仍必须生效，故把两者链到同一个 controller 上。
+   */
+  const controller = new AbortController();
+  const onCallerAbort = (): void => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener('abort', onCallerAbort, { once: true });
+
+  let idle: ReturnType<typeof setTimeout> | null = null;
+  const kick = (): void => {
+    if (idle) clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), SEGMENT_TIMEOUT_MS);
+  };
+  const stop = (): void => {
+    if (idle) {
+      clearTimeout(idle);
+      idle = null;
+    }
+    signal.removeEventListener('abort', onCallerAbort);
+  };
+
+  kick();
+  try {
+    const res = await fetch(url, { signal: controller.signal, headers: { Accept: '*/*' } });
+    if (!res.ok) {
+      // 5xx / 408 / 429 多为源站抖动或限流，值得退避重试；其余 4xx 视为确定性缺失
+      const retryable = res.status >= 500 || res.status === 408 || res.status === 429;
+      throw new SegmentFetchError(`HTTP ${res.status}`, retryable);
+    }
+    // 逐块读并在每块续期：慢源上「总耗时超过 SEGMENT_TIMEOUT_MS」不再等于失败
+    const reader = res.body?.getReader();
+    if (!reader) return res.arrayBuffer();
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      kick();
+      parts.push(value);
+      total += value.byteLength;
+    }
+    // 一次分配后按序拷贝：分片通常只有几 MB，比逐块拼接的中间副本更省
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out.buffer;
+  } finally {
+    stop();
   }
-  return res.arrayBuffer();
 }
 
 /**

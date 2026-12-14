@@ -38,8 +38,23 @@ const AHEAD_SEGMENTS = envInt(process.env.SERVER_PREFETCH_AHEAD, 100, 5, 5000);
 const IDLE_MS = envInt(process.env.SERVER_PREFETCH_IDLE_MS, 10 * 60 * 1000, 30_000, 6 * 3600 * 1000);
 /** 单个分片下载超时 */
 const SEGMENT_TIMEOUT_MS = envInt(process.env.SERVER_PREFETCH_TIMEOUT_MS, 15_000, 3000, 120_000);
-/** 同时存在的预取会话上限，防止换台频繁时堆积 */
+/** 同时存在的预取会话软顶：超过它就只淘汰「闲置」会话，保护用户正在看/暂停中的 */
 const MAX_SESSIONS = 4;
+/**
+ * 会话硬顶（软顶的 2 倍）：到硬顶时**无条件**淘汰，保证「切台狂点」不会把并发堆到几十路。
+ *
+ * 为什么必须有硬顶：每个会话都会开 `SERVER_PREFETCH_CONCURRENCY`（默认 6）路并发。
+ * 只保留「跳过活跃会话」这一条软规则时，上游一旦钉住不返回（慢源/被限流），所有会话
+ * 都是 `running > 0` → 一个都不可淘汰 → 连续切台 10 次就有 14 个会话（实测基线+14），
+ * 最坏 84 路并发打同一批源，正好是本模块注释里要避免的「把采集站打挂」。
+ * 硬顶只在极端情况下生效，正常使用（≤4 个会话）完全不受影响。
+ */
+const MAX_SESSIONS_HARD = MAX_SESSIONS * 2;
+/**
+ * 淘汰会话时的「刚活动过」保护窗口：60 秒内有播放动静的会话不踢。
+ * 用户暂停两分钟后回来继续看是常态，踢掉它等于让预取窗口凭空消失。
+ */
+const SESSION_EVICT_GRACE_MS = 60_000;
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -101,6 +116,34 @@ function stopSession(session: WarmSession): void {
   }
 }
 
+/**
+ * 挑一个要淘汰的会话（软顶/硬顶双阈值）。返回 null 表示本次不淘汰。
+ *
+ * 两层分工：
+ * - **软顶**（`MAX_SESSIONS`）：只淘汰「闲置」会话（`running === 0` 且 60s 内没动静），
+ *   保护用户正在看的、以及刚暂停还没走的；全都不可淘汰就返回 null —— 宁可多留一个会话，
+ *   也不要踢掉用户正在看的那条（这条规则解决的是体验）。
+ * - **硬顶**（`MAX_SESSIONS_HARD`）：无条件淘汰 `lastActive` 最小的那个，哪怕它在下载、
+ *   哪怕它刚活动过。硬顶解决的是**资源**：不设它的话，上游钉住时所有会话都不可淘汰，
+ *   会话数与会话数×6 的上游并发会无界增长。
+ *   被淘汰会话的在途 fetch 不会立刻消失（worker 卡在 await 上），但每个 fetch 都有
+ *   `headerTimeoutMs`（默认 15s）兜底，所以硬顶保证「增长立刻有界、存量在一个头超时窗口内收敛」。
+ */
+function pickEvictionVictim(now: number): WarmSession | null {
+  const all = [...sessions.values()];
+  if (sessions.size >= MAX_SESSIONS_HARD) {
+    const oldest = all.sort((a, b) => a.lastActive - b.lastActive)[0];
+    return oldest ?? null;
+  }
+  if (sessions.size >= MAX_SESSIONS) {
+    const evictable = all
+      .filter((s) => s.running === 0 && now - s.lastActive >= SESSION_EVICT_GRACE_MS)
+      .sort((a, b) => a.lastActive - b.lastActive);
+    return evictable[0] ?? null;
+  }
+  return null;
+}
+
 /** 开一个预取会话（同一个播放列表重复调用是幂等的） */
 export function startServerWarm(segments: string[]): void {
   if (!ENABLED || segments.length === 0) return;
@@ -110,11 +153,9 @@ export function startServerWarm(segments: string[]): void {
     existing.lastActive = Date.now();
     return;
   }
-  // 会话过多时淘汰最久没动静的那个
-  if (sessions.size >= MAX_SESSIONS) {
-    const oldest = [...sessions.values()].sort((a, b) => a.lastActive - b.lastActive)[0];
-    if (oldest) stopSession(oldest);
-  }
+  // 软顶保护体验（别踢正在看的），硬顶保护资源（别把并发堆到几十路），见 pickEvictionVictim
+  const victim = pickEvictionVictim(Date.now());
+  if (victim) stopSession(victim);
   const session: WarmSession = {
     key,
     segments,
@@ -180,8 +221,10 @@ async function runSession(session: WarmSession): Promise<void> {
       if (!url || !isCacheableSegment(url)) {
         continue;
       }
-      // 只 stat 判断存在性（原来用 getCachedSegment 会把整片读进内存再丢掉）
-      if (await hasCachedSegment(url)) {
+      // 只 stat 判断存在性（原来用 getCachedSegment 会把整片读进内存再丢掉）。
+      // touch:false —— 这是「将来要播的片备好了没」，不是「用户看过这片」；
+      // 若也刷 mtime，窗口内 100 个没人看过的分片都会被标成「最近使用」，LRU 语义失真。
+      if (await hasCachedSegment(url, { touch: false })) {
         session.done += 1;
         continue;
       }
@@ -246,6 +289,9 @@ export function warmFromPlaylist(text: string, baseUrl: string): void {
     try {
       const res = await fetchWithSafeRedirects(variantUrl, {
         headers: { 'User-Agent': UA, Accept: '*/*' },
+        // 变体清单是文本（通常 < 5KB），整链 15s 死线在这里可以接受：不存在
+        // 「切断慢速大文件」的问题，加看门狗反而是多一层复杂度。真正需要看门狗的是
+        // 分片下载（见 fetchOnce 的 headerTimeoutMs）。
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.res.ok) return;

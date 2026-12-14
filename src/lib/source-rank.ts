@@ -1,6 +1,7 @@
 import type { AggregatedPlay } from './aggregate';
 import { runPool } from './concurrency';
 import { fetchUpstream } from './fetch-utils';
+import { withHostLimit } from './host-gate';
 import { qualityCacheKey, readQualityCache, writeQualityCache } from './quality-cache';
 import { parseBestHeight, probeHeaders, readTextPrefix } from './quality-probe';
 import type { RankedSource, SourceConfig } from './types';
@@ -152,11 +153,16 @@ async function probeSource(
   const task = (async (): Promise<ProbeOutcome> => {
     const startedAt = performance.now();
     try {
-      const res = await fetchUpstream(episodeUrl, {
-        timeoutMs,
-        headers: probeHeaders(source),
-        signal,
-      });
+      // 过 host 闸门（N6）：/api/quality 的深探测早就过了，这里（详情页择优）原来没过，
+      // 而它是「每次开影片都会走」的链路，PROBE_CONCURRENCY=3 只是单请求内限制，
+      // 多用户叠加会线性放大对同一弱源的冲击。host-gate 挂 globalThis 后这里才是真正全局的。
+      const res = await withHostLimit(source.url, () =>
+        fetchUpstream(episodeUrl, {
+          timeoutMs,
+          headers: probeHeaders(source),
+          signal,
+        })
+      );
       const ttfbMs = Math.round(performance.now() - startedAt);
       if (!res.ok) {
         const error = `HTTP ${res.status}`;

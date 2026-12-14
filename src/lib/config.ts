@@ -91,7 +91,7 @@ const SPEC: ConfigSpec[] = [
   { group: '网络/安全', key: 'LIVE_ALLOW_PRIVATE', fallback: '0', note: '=1 允许内网直播源' },
   { group: '网络/安全', key: 'SSRF_DNS_FAIL_OPEN', fallback: '0', note: '代理模式下 DNS 失败是否放行（安全优先，默认拒绝）' },
   { group: '网络/安全', key: 'ANON_IMAGE_HOSTS', fallback: 'doubanio.viki.moe', note: '可匿名代理的图片域（逗号分隔）' },
-  { group: '网络/安全', key: 'REQUEST_TIMEOUT', fallback: '8000', note: '通用代理整链超时（毫秒）' },
+  { group: '网络/安全', key: 'REQUEST_TIMEOUT', fallback: '8000', note: '通用代理响应头超时 / 响应体无进展超时（毫秒）' },
 ];
 
 /** 当前生效配置（按 SPEC 顺序，敏感项脱敏） */
