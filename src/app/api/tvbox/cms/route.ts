@@ -2,10 +2,11 @@ import { NextResponse } from 'next/server';
 import {
   AGGREGATED_CATEGORIES,
   aggregateDetail,
-  aggregateList,
   decodeAggregatedId,
   encodeAggregatedId,
 } from '@/lib/aggregate';
+import { aggregateListCached } from '@/lib/aggregate-cache';
+import { jsonResponseWithCache } from '@/lib/http-cache';
 import { getSources } from '@/lib/source-store';
 import { tvboxGuard, tvboxTokenQuery } from '@/lib/tvbox-auth';
 
@@ -24,6 +25,11 @@ export const runtime = 'nodejs';
  *   ?wd=关键词              聚合搜索
  *   ?ac=detail&ids=<id>     详情（多条线路并列）
  *   ?h=<小时>               只取最近 N 小时更新的内容
+ *   ?nocache=1              跳过缓存读（强制回源并刷新缓存）
+ *
+ * 列表/搜索走 `aggregateListCached`：与发现页共享同一份服务端缓存
+ * （同分类同页同源集合 → 同一个 key），所以电视端与浏览器看到的内容完全一致。
+ * 详情（ids）**不缓存**，保持实时。
  */
 
 const PAGE_SIZE = 60;
@@ -86,6 +92,7 @@ export async function GET(req: Request) {
   const categoryId = pickCategoryId(url);
   const hoursRaw = parseInt(url.searchParams.get('h') || '0', 10);
   const h = Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : 0;
+  const noCache = url.searchParams.get('nocache') === '1';
 
   // 源来自服务端唯一一份配置：data/sources.json 优先，缺失时回落 DEFAULT_SOURCES 种子。
   // 浏览器里加的源下一次请求就生效，TVBox 无需重启、无需改配置。
@@ -161,12 +168,16 @@ export async function GET(req: Request) {
   }
 
   // —— 列表 / 搜索 ——
-  const { items, page, pageCount } = await aggregateList(sources, {
-    wd: wd || undefined,
-    page: wd ? 1 : pg,
-    categoryId: categoryId || undefined,
-    h,
-  });
+  const { items, page, pageCount, cache } = await aggregateListCached(
+    sources,
+    {
+      wd: wd || undefined,
+      page: wd ? 1 : pg,
+      categoryId: categoryId || undefined,
+      h,
+    },
+    { noCache }
+  );
 
   const list = items.slice(0, PAGE_SIZE).map((item) => ({
     vod_id: encodeAggregatedId(item.refs),
@@ -181,14 +192,20 @@ export async function GET(req: Request) {
     vod_director: '',
   }));
 
-  return NextResponse.json({
-    code: 1,
-    msg: '数据列表',
-    page,
-    pagecount: wd ? 1 : pageCount,
-    limit: String(PAGE_SIZE),
-    total: list.length,
-    class: wd ? [] : classList(),
-    list,
-  });
+  // 缓存头：TVBox 用 OkHttp，默认不读 Cache-Control，加了无害；
+  // 真正省时间的是服务端缓存（对它同样生效），ETag/304 则给支持条件请求的客户端分支用。
+  return jsonResponseWithCache(
+    req,
+    {
+      code: 1,
+      msg: '数据列表',
+      page,
+      pagecount: wd ? 1 : pageCount,
+      limit: String(PAGE_SIZE),
+      total: list.length,
+      class: wd ? [] : classList(),
+      list,
+    },
+    { ttlSeconds: cache.ttlSeconds, status: cache.status, ageSeconds: cache.ageSeconds }
+  );
 }

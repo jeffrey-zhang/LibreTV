@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { aggregateList } from '@/lib/aggregate';
+import { aggregateListCached } from '@/lib/aggregate-cache';
+import { jsonResponseWithCache } from '@/lib/http-cache';
 import { getSources } from '@/lib/source-store';
 
 export const runtime = 'nodejs';
@@ -9,7 +10,8 @@ export const runtime = 'nodejs';
  *
  * 发现页此前在浏览器里直接并发请求各采集站再自己合并——那套逻辑（跨源合并、
  * 分类匹配、翻页去重）与服务端 TVBox 的实现是两份代码，两边内容必然漂移。
- * 现在发现页只渲染，取数统一走这里，内部只调 `aggregateList`——与 TVBox 同一条链路。
+ * 现在发现页只渲染，取数统一走 `aggregateListCached`——与 TVBox 同一条链路、
+ * 同一份服务端缓存（同分类同页同源集合 = 同一个缓存 key）。
  *
  * 参数：
  *   cat  一级/二级分类 id（缺省 = 各站最新）
@@ -17,6 +19,7 @@ export const runtime = 'nodejs';
  *   h    最近 N 小时（只允许 0/24/168/720，与发现页时间档一致）
  *   src  逗号分隔的源 key 子集（缺省 = 全部；未知 key 忽略）
  *   year 目录型分类的年份档（'all' / 'y2025' / '2025' / 'yolder'）
+ *   nocache=1  跳过缓存读（强制回源并刷新缓存），便于调试与强制更新
  */
 
 /** 允许的时间档（白名单，防止被当成任意上游参数透传） */
@@ -44,6 +47,7 @@ export async function GET(req: Request): Promise<NextResponse> {
   const h = ALLOWED_HOURS.has(hoursRaw) ? hoursRaw : 0;
   const year = (url.searchParams.get('year') || '').trim();
   const srcParam = (url.searchParams.get('src') || '').trim();
+  const noCache = url.searchParams.get('nocache') === '1';
 
   const { sources } = await getSources();
   const wanted = srcParam
@@ -66,12 +70,16 @@ export async function GET(req: Request): Promise<NextResponse> {
     });
   }
 
-  const { items, page, pageCount } = await aggregateList(picked, {
-    categoryId: cat || undefined,
-    page: pg,
-    h,
-    year: year || undefined,
-  });
+  const { items, page, pageCount, cache } = await aggregateListCached(
+    picked,
+    {
+      categoryId: cat || undefined,
+      page: pg,
+      h,
+      year: year || undefined,
+    },
+    { noCache }
+  );
 
   // srcUrl 用全量源表解析：目录型分类的条目可能来自「当前未勾选但存在」的源
   const byKey = new Map(sources.map((source) => [source.key, source]));
@@ -93,5 +101,10 @@ export async function GET(req: Request): Promise<NextResponse> {
     };
   });
 
-  return NextResponse.json({ items: list, page, pageCount, total: list.length });
+  // 缓存头：TTL 内浏览器直接用本地副本；ETag 让过期后的回访只付 304 的代价
+  return jsonResponseWithCache(
+    req,
+    { items: list, page, pageCount, total: list.length },
+    { ttlSeconds: cache.ttlSeconds, status: cache.status, ageSeconds: cache.ageSeconds }
+  );
 }

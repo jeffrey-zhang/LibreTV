@@ -2,7 +2,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetAggregateListCacheForTest } from '@/lib/aggregate-cache';
 import { resetSourceStoreForTest } from '@/lib/source-store';
+import { GET as discoverGET } from '../../discover/list/route';
 import { GET } from './route';
 
 /**
@@ -14,6 +16,7 @@ import { GET } from './route';
  *    本文件用「ac=detail&wd=老友记 必须有结果」锁住该修复，防止被改回详情分支。
  * 2. 分类扩展：ac=class 返回 92 项（9 一级 + 83 可见叶），一级分类 t=movie 能取到内容。
  * 3. 源来自服务端配置：浏览器新增源后，同进程下一次请求就能用上。
+ * 4. 内容缓存：X-Cache HIT/MISS、ETag、If-None-Match→304、与发现页共享同一份缓存。
  *
  * 上游一律 mock fetch，无真实网络；源地址用 .example.com（DNS 解析失败即视为公网放行）。
  */
@@ -100,16 +103,21 @@ beforeEach(async () => {
   setSources('https://cms-tvbox.example.com/api.php');
   delete process.env.TVBOX_CLASS_LEAVES;
   delete process.env.SOURCES_LOCKED;
+  delete process.env.DISCOVER_CACHE_TTL;
+  // 内容缓存是模块级单例：每个用例从干净状态起步
+  resetAggregateListCacheForTest();
   resetSourceStoreForTest();
 });
 
 afterEach(async () => {
   vi.unstubAllGlobals();
   resetSourceStoreForTest();
+  resetAggregateListCacheForTest();
   delete process.env.SOURCES_FILE;
   delete process.env.DEFAULT_SOURCES;
   delete process.env.TVBOX_TOKEN;
   delete process.env.TVBOX_CLASS_LEAVES;
+  delete process.env.DISCOVER_CACHE_TTL;
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -242,5 +250,91 @@ describe('GET /api/tvbox/cms', () => {
     const res = await GET(makeRequest('ac=list&t=movie_action&pg=1'));
     const data = (await res.json()) as { list: Array<{ vod_id: string }> };
     expect(data.list.some((item) => item.vod_id.includes(added.key))).toBe(true);
+  });
+});
+
+describe('GET /api/tvbox/cms 内容缓存', () => {
+  it('分类请求第一次 MISS，第二次 HIT 且不再打上游', async () => {
+    const fetchSpy = installFetchMock();
+    const first = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    expect(first.status).toBe(200);
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(first.headers.get('cache-control')).toBe(
+      'public, max-age=90, stale-while-revalidate=180'
+    );
+    expect(first.headers.get('etag')).toMatch(/^"[0-9a-f]{16}"$/);
+    const callsAfterFirst = fetchSpy.mock.calls.length;
+
+    const second = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    expect(second.headers.get('x-cache')).toBe('HIT');
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterFirst);
+    expect(await second.json()).toEqual(await first.json());
+  });
+
+  it('If-None-Match 匹配 → 304 且无 body', async () => {
+    installFetchMock();
+    const first = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    const etag = first.headers.get('etag') as string;
+    expect(etag).toBeTruthy();
+
+    const second = await GET(
+      new Request(
+        `https://local.test/api/tvbox/cms?t=${encodeURIComponent(TOKEN)}&ac=list&t=movie&pg=1`,
+        { headers: { 'if-none-match': etag } }
+      )
+    );
+    expect(second.status).toBe(304);
+    expect(await second.text()).toBe('');
+  });
+
+  it('与发现页共享同一份缓存：发现页先取，TVBox 直接 HIT', async () => {
+    const fetchSpy = installFetchMock();
+    // 发现页：/api/discover/list?cat=movie&pg=1
+    const discover = await discoverGET(new Request('https://local.test/api/discover/list?cat=movie&pg=1'));
+    expect(discover.headers.get('x-cache')).toBe('MISS');
+    const callsAfterDiscover = fetchSpy.mock.calls.length;
+
+    // TVBox：同分类同页 → 必须命中同一份（一个上游请求都不发）
+    const cms = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    expect(cms.headers.get('x-cache')).toBe('HIT');
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterDiscover);
+
+    // 内容也一致（同样的条目顺序与标题）
+    const discoverBody = (await discover.json()) as { items: Array<{ name: string }> };
+    const cmsBody = (await cms.json()) as { list: Array<{ vod_name: string }> };
+    expect(cmsBody.list.map((item) => item.vod_name)).toEqual(
+      discoverBody.items.map((item) => item.name)
+    );
+  });
+
+  it('?nocache=1 强制回源（MISS）', async () => {
+    const fetchSpy = installFetchMock();
+    await GET(makeRequest('ac=list&t=movie&pg=1'));
+    const callsAfterFirst = fetchSpy.mock.calls.length;
+    const forced = await GET(makeRequest('ac=list&t=movie&pg=1&nocache=1'));
+    expect(forced.headers.get('x-cache')).toBe('MISS');
+    expect(fetchSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it('搜索请求同样走缓存（同 wd 第二次命中）', async () => {
+    const fetchSpy = installFetchMock();
+    await GET(makeRequest('ac=detail&wd=老友记'));
+    const callsAfterFirst = fetchSpy.mock.calls.length;
+    const second = await GET(makeRequest('ac=detail&wd=老友记'));
+    expect(second.headers.get('x-cache')).toBe('HIT');
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterFirst);
+  });
+
+  it('详情请求不缓存（保持实时）', async () => {
+    installFetchMock();
+    const first = await GET(makeRequest('ac=detail&ids=env_0-123'));
+    expect(first.headers.get('x-cache')).toBeNull();
+    expect(first.headers.get('cache-control')).toBeNull();
+  });
+
+  it('ac=class 分类清单是静态常量，不参与内容缓存', async () => {
+    installFetchMock();
+    const res = await GET(makeRequest('ac=class'));
+    expect(res.headers.get('x-cache')).toBeNull();
   });
 });
