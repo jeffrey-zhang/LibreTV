@@ -110,10 +110,39 @@ export async function getCachedSegment(url: string): Promise<Buffer | null> {
   }
 }
 
-let totalBytes = -1;
+/**
+ * 缓存状态挂在 globalThis 上，而不是模块作用域。
+ *
+ * Next 按路由分入口打包：预热器、代理、/api/status 可能落在不同 bundle 里，
+ * 模块级变量在各自 bundle 中是两份，totalBytes 互不可见 —— 于是「一边一直写、
+ * 另一边以为没超」，缓存无限增长（实测 2.35GB 超出 2GB 上限）。globalThis 是同一
+ * 进程内所有 bundle 唯一共享的面，用 Symbol.for 取同一个键即可。
+ */
+const GLOBALS_KEY = Symbol.for('libretv.segment-cache.v1');
 
-async function currentTotal(): Promise<number> {
-  if (totalBytes >= 0) return totalBytes;
+interface SegmentCacheGlobals {
+  /** 当前总字节；-1 表示尚未扫描磁盘 */
+  totalBytes: number;
+  /** 淘汰任务串行链：并发写入时多个 evict 必须排队，否则互相读旧值、重复删同一批 */
+  evictChain: Promise<void>;
+  /** 上次淘汰开始时间，用于防抖 */
+  lastEvictMs: number;
+  /** 定期清理定时器是否已启动 */
+  timerStarted: boolean;
+}
+
+function getGlobals(): SegmentCacheGlobals {
+  const root = globalThis as unknown as Record<symbol, SegmentCacheGlobals | undefined>;
+  let g = root[GLOBALS_KEY];
+  if (!g) {
+    g = { totalBytes: -1, evictChain: Promise.resolve(), lastEvictMs: 0, timerStarted: false };
+    root[GLOBALS_KEY] = g;
+  }
+  return g;
+}
+
+/** 扫描磁盘真实占用（顺带清理崩溃残留的过期临时文件），不读缓存值 */
+async function scanTotal(): Promise<number> {
   try {
     const dirPath = cacheDir();
     const files = await readdir(dirPath);
@@ -134,42 +163,142 @@ async function currentTotal(): Promise<number> {
         sum += (await stat(full)).size;
       } catch { /* 文件可能已被淘汰 */ }
     }
-    totalBytes = sum;
+    return sum;
   } catch {
-    totalBytes = 0;
+    return 0;
   }
-  return totalBytes;
 }
 
-/** 按最近最少使用淘汰，直到回落到上限以内 */
+async function currentTotal(): Promise<number> {
+  const g = getGlobals();
+  if (g.totalBytes >= 0) return g.totalBytes;
+  g.totalBytes = await scanTotal();
+  return g.totalBytes;
+}
+
+/** 淘汰目标：降到上限的 90%，留 10% 缓冲，避免每写一片就触发一次全量淘汰 */
+const EVICT_TARGET_RATIO = 0.9;
+/** 两次淘汰调度的最小间隔（毫秒），避免高频写入时反复扫目录 */
+const EVICT_DEBOUNCE_MS = 3000;
+/** 定期清理间隔：即使没有新写入，也会清理过期条目并校准占用（默认 5 分钟） */
+const EVICT_INTERVAL_MS = 5 * 60 * 1000;
+
+/**
+ * 按「先过期、再最近最少使用」淘汰，直到回落到上限的 90%。
+ *
+ * 修复缓存无限增长的四点：
+ * 1. 超限时**强制重扫磁盘**校准 totalBytes，不信任可能被多入口累加弄脏的内存值；
+ * 2. 淘汰时一并清理 TTL 过期的条目（按 meta.writtenAt），避免「没人再读就永远不清理」；
+ * 3. 由 scheduleEvict 串行化调度，并发写入不会互相读旧值、重复删；
+ * 4. 删除失败只记录不抛出，单个文件删不掉不影响继续淘汰后面的。
+ */
 async function evictIfNeeded(): Promise<void> {
-  let total = await currentTotal();
+  const g = getGlobals();
+  let total = g.totalBytes;
+  if (total < 0) {
+    total = await scanTotal();
+    g.totalBytes = total;
+  }
   if (total <= MAX_CACHE_BYTES) return;
+
+  // 超限：强制重扫，把内存值对齐真实磁盘（多入口累加、删除失败都会造成偏差）
+  total = await scanTotal();
+  g.totalBytes = total;
+  if (total <= MAX_CACHE_BYTES) return;
+
   const dirPath = cacheDir();
   let files: string[] = [];
   try {
     files = (await readdir(dirPath)).filter((n) => n.endsWith('.bin'));
-  } catch {
+  } catch (err) {
+    console.warn('[segment-cache] 读取缓存目录失败，跳过本次淘汰:', err);
     return;
   }
-  const entries: Array<{ file: string; size: number; atime: number }> = [];
+
+  const now = Date.now();
+  const entries: Array<{ file: string; size: number; atime: number; expired: boolean }> = [];
   for (const name of files) {
+    const full = path.join(dirPath, name);
     try {
-      const info = await stat(path.join(dirPath, name));
-      entries.push({ file: path.join(dirPath, name), size: info.size, atime: info.mtimeMs });
-    } catch { /* 忽略 */ }
+      const info = await stat(full);
+      // TTL 只看 meta.writtenAt（写入时间）；mtime 被命中刷新过，只能用于 LRU 排序
+      let expired = false;
+      if (CACHE_TTL_MS > 0) {
+        try {
+          const meta = JSON.parse(await readFile(full.replace(/\.bin$/, '.meta'), 'utf8')) as SegmentMeta;
+          if (typeof meta?.writtenAt === 'number' && now - meta.writtenAt > CACHE_TTL_MS) expired = true;
+        } catch {
+          /* 无 meta 无法判断，按未过期处理，交给 LRU */
+        }
+      }
+      entries.push({ file: full, size: info.size, atime: info.mtimeMs, expired });
+    } catch { /* 文件可能已被淘汰 */ }
   }
-  entries.sort((a, b) => a.atime - b.atime);
+
+  // 过期条目优先删除（不论新旧），其余按最近最少使用排序
+  entries.sort((a, b) => {
+    if (a.expired !== b.expired) return a.expired ? -1 : 1;
+    return a.atime - b.atime;
+  });
+
+  const target = MAX_CACHE_BYTES * EVICT_TARGET_RATIO;
   for (const entry of entries) {
-    if (total <= MAX_CACHE_BYTES * 0.9) break;
+    if (g.totalBytes <= target) break;
     try {
       await unlink(entry.file);
       // meta 与正文同生共死，避免孤儿 meta 让后续同名条目误判 TTL
       await unlink(entry.file.replace(/\.bin$/, '.meta')).catch(() => {});
-      total -= entry.size;
-    } catch { /* 忽略 */ }
+      g.totalBytes = Math.max(0, g.totalBytes - entry.size);
+    } catch (err) {
+      console.warn('[segment-cache] 删除缓存文件失败，继续淘汰下一个:', entry.file, err);
+    }
   }
-  totalBytes = Math.max(0, total);
+  // 收尾再扫一次：删除失败的文件仍占空间，内存值必须与真实磁盘一致
+  g.totalBytes = await scanTotal();
+}
+
+/**
+ * 调度一次淘汰：串行化 + 防抖，写入路径调用、不阻塞请求。
+ * 多次写入只会排队，不会并发执行互相干扰。
+ *
+ * 防抖只在「尚未超限」时生效；一旦超限就立即排队，否则高频写入时
+ * 3 秒防抖窗口内会持续超限（实测写 20MB 时停在正好 5MB 不再下压）。
+ */
+function scheduleEvict(): void {
+  const g = getGlobals();
+  const now = Date.now();
+  const overLimit = g.totalBytes > MAX_CACHE_BYTES;
+  if (!overLimit && now - g.lastEvictMs < EVICT_DEBOUNCE_MS) return;
+  g.evictChain = g.evictChain
+    .then(() => {
+      g.lastEvictMs = Date.now();
+      return evictIfNeeded();
+    })
+    .catch((err) => {
+      console.warn('[segment-cache] 淘汰任务异常:', err);
+    });
+}
+
+/** 立即执行一次淘汰并等待完成（运维/验证用，绕过防抖与队列） */
+export async function forceEvict(): Promise<void> {
+  await evictIfNeeded();
+}
+
+/**
+ * 启动定期清理（幂等）。即使长时间没有新写入，也会清理过期条目并校准占用，
+ * 保证磁盘占用不会因为「只写不读」而持续增长。
+ */
+export function startEvictTimer(): void {
+  const g = getGlobals();
+  if (g.timerStarted) return;
+  g.timerStarted = true;
+  const timer = setInterval(() => {
+    g.evictChain = g.evictChain
+      .then(() => evictIfNeeded())
+      .catch((err) => console.warn('[segment-cache] 定期清理异常:', err));
+  }, EVICT_INTERVAL_MS);
+  // 不阻止进程退出（Next 常驻，但测试/短命进程不该被定时器挂住）
+  (timer as unknown as { unref?: () => void }).unref?.();
 }
 
 /**
@@ -198,8 +327,9 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
     metaWritten = true;
     await rename(tmpFile, finalFile);
     tmpCreated = false;
-    if (totalBytes >= 0) totalBytes += data.byteLength - previousSize;
-    void evictIfNeeded().catch(() => {});
+    const g = getGlobals();
+    if (g.totalBytes >= 0) g.totalBytes += data.byteLength - previousSize;
+    scheduleEvict();
   } catch {
     // 写入失败：清掉临时文件与刚写出的 meta，避免半截内容被当命中或误导 TTL 判定
     if (tmpCreated) await unlink(tmpFile).catch(() => {});
@@ -299,7 +429,7 @@ export async function getServerCacheStats(): Promise<{
       } catch { /* 忽略 */ }
     }
   } catch { /* 目录还不存在 */ }
-  totalBytes = bytes;
+  getGlobals().totalBytes = bytes;
   return { enabled: ENABLED, files, bytes, maxBytes: MAX_CACHE_BYTES, ttlMs: CACHE_TTL_MS, dir: dirPath };
 }
 
@@ -312,5 +442,5 @@ export async function clearServerCache(): Promise<void> {
       await unlink(path.join(dirPath, name)).catch(() => {});
     }
   } catch { /* 忽略 */ }
-  totalBytes = 0;
+  getGlobals().totalBytes = 0;
 }
