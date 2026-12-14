@@ -17,6 +17,11 @@ export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return;
   if (process.env.NEXT_PHASE === 'phase-production-build') return;
 
+  // 先打印一次生效配置：排查「我明明设了 XX 为什么没生效」时，这是第一手证据
+  // （敏感项只显示「已设置」，不会把密码写进日志）
+  const { logConfigSnapshot } = await import('./lib/config');
+  logConfigSnapshot();
+
   const { startDiscoverWarmScheduler } = await import('./lib/warm-discover');
   startDiscoverWarmScheduler();
 

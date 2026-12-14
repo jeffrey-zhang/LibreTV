@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
+import { cmsRequestHeaders, parseDetailPageHtml, tryParseDetail } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import type { SourceConfig, VideoDetail } from '@/lib/types';
@@ -64,15 +64,12 @@ export async function GET(req: Request) {
     const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
     if (res.ok) {
       const data = await res.json();
-      try {
-        const detail = parseDetail(data, source);
-        if (detail.episodes.length > 0) {
-          resolved = detail;
-        }
-        // 有详情但无播放地址 → 继续尝试详情页
-      } catch {
-        // 列表接口无内容 → 继续尝试详情页
+      // 用返回值表达「没有数据」：null = 该源没有这条资源（区别于上游格式异常）
+      const detail = tryParseDetail(data, source);
+      if (detail && detail.episodes.length > 0) {
+        resolved = detail;
       }
+      // 有详情但无播放地址 → 继续尝试详情页
     }
 
     // 2) 详情页 HTML 提取

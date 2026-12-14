@@ -16,13 +16,27 @@ interface Entry {
 const MAX_ENTRIES = 10;
 const MAX_TOTAL_BYTES = 256 * 1024 * 1024; // 256MB
 
-const store = new Map<string, Entry>();
+/**
+ * 状态挂在 globalThis：`/api/live/playlist` 与 `/api/live/epg` 是两个入口，
+ * 模块级 Map 会让它们各持一份（EPG 可达数十 MB，内存直接翻倍且互不命中）。
+ */
+const LIVE_CACHE_GLOBALS = Symbol.for('libretv.live-cache.v1');
+
+function store(): Map<string, Entry> {
+  const box = globalThis as unknown as Record<symbol, Map<string, Entry> | undefined>;
+  let slot = box[LIVE_CACHE_GLOBALS];
+  if (!slot) {
+    slot = new Map<string, Entry>();
+    box[LIVE_CACHE_GLOBALS] = slot;
+  }
+  return slot;
+}
 
 export function getLiveCache<T>(key: string): T | undefined {
-  const entry = store.get(key);
+  const entry = store().get(key);
   if (!entry) return undefined;
   if (Date.now() > entry.expiresAt) {
-    store.delete(key);
+    store().delete(key);
     return undefined;
   }
   return entry.value as T;
@@ -33,24 +47,24 @@ export function setLiveCache(key: string, value: unknown, ttlMs: number, sizeHin
   const bytes = Math.max(sizeHint ?? 0, 64 * 1024);
 
   // 先清理已过期条目
-  for (const [k, v] of store) {
-    if (now > v.expiresAt) store.delete(k);
+  for (const [k, v] of store()) {
+    if (now > v.expiresAt) store().delete(k);
   }
 
   // 容量上限：逐出最旧写入的条目（Map 迭代序即插入序）
-  while (store.size >= MAX_ENTRIES) {
-    const oldest = store.keys().next().value;
+  while (store().size >= MAX_ENTRIES) {
+    const oldest = store().keys().next().value;
     if (oldest === undefined) break;
-    store.delete(oldest);
+    store().delete(oldest);
   }
   let total = 0;
-  for (const v of store.values()) total += v.bytes;
-  while (total + bytes > MAX_TOTAL_BYTES && store.size > 0) {
-    const oldest = store.keys().next().value;
+  for (const v of store().values()) total += v.bytes;
+  while (total + bytes > MAX_TOTAL_BYTES && store().size > 0) {
+    const oldest = store().keys().next().value;
     if (oldest === undefined) break;
-    total -= store.get(oldest)!.bytes;
-    store.delete(oldest);
+    total -= store().get(oldest)!.bytes;
+    store().delete(oldest);
   }
 
-  store.set(key, { value, expiresAt: now + ttlMs, bytes });
+  store().set(key, { value, expiresAt: now + ttlMs, bytes });
 }

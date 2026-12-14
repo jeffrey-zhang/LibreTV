@@ -95,11 +95,30 @@ export class SourceValidationError extends SourceStoreError {
   }
 }
 
-/** 模块级缓存：mtime 命中直接返回，外部手工改文件也能感知（mtime 变了就重读） */
-let cached: { mtimeMs: number; view: SourcesView } | null = null;
+/**
+ * 缓存与写链挂在 globalThis，而不是模块作用域。
+ *
+ * getSources() 被 4 个路由 + 预热器调用，而 Next 按路由分入口打包：模块级变量在每个
+ * bundle 里各一份 → 每请求一次多余的 fs.stat、mtime 变更时被重复读盘；写链（writeChain）
+ * 更是各 bundle 独立，一旦新增第二个写入口（如导入源），跨 bundle 的「读-改-写」就会
+ * 互相覆盖丢更新。aggregate-cache / segment-cache / fetch-utils 已统一到 globalThis。
+ */
+const SOURCE_STORE_GLOBALS = Symbol.for('libretv.source-store.v1');
 
-/** 写操作串行化链：保证「读-改-写」不交错（单进程内有效） */
-let writeChain: Promise<unknown> = Promise.resolve();
+interface SourceStoreGlobals {
+  cached: { mtimeMs: number; view: SourcesView } | null;
+  writeChain: Promise<unknown>;
+}
+
+function storeGlobals(): SourceStoreGlobals {
+  const box = globalThis as unknown as Record<symbol, SourceStoreGlobals | undefined>;
+  let slot = box[SOURCE_STORE_GLOBALS];
+  if (!slot) {
+    slot = { cached: null, writeChain: Promise.resolve() };
+    box[SOURCE_STORE_GLOBALS] = slot;
+  }
+  return slot;
+}
 
 /** 源配置文件路径：SOURCES_FILE 优先，其次 DATA_DIR/sources.json */
 export function getSourcesFilePath(): string {
@@ -229,11 +248,12 @@ export async function getSources(): Promise<SourcesView> {
   try {
     mtimeMs = (await fs.stat(file)).mtimeMs;
   } catch {
-    cached = null;
+    storeGlobals().cached = null;
     return envView();
   }
 
-  if (cached && cached.mtimeMs === mtimeMs) return cloneView(cached.view);
+  const hit = storeGlobals().cached;
+  if (hit && hit.mtimeMs === mtimeMs) return cloneView(hit.view);
 
   let parsed: unknown;
   try {
@@ -243,14 +263,14 @@ export async function getSources(): Promise<SourcesView> {
       '[LibreTV] 源配置文件解析失败，已回落 DEFAULT_SOURCES 种子：',
       err instanceof Error ? err.message : err
     );
-    cached = null;
+    storeGlobals().cached = null;
     return envView();
   }
 
   const list = parseFileSources(parsed);
   if (!list) {
     console.warn('[LibreTV] 源配置文件结构异常，已回落 DEFAULT_SOURCES 种子');
-    cached = null;
+    storeGlobals().cached = null;
     return envView();
   }
 
@@ -265,7 +285,7 @@ export async function getSources(): Promise<SourcesView> {
     updatedAt,
     limit: getSourcesLimit(),
   };
-  cached = { mtimeMs, view };
+  storeGlobals().cached = { mtimeMs, view };
   return cloneView(view);
 }
 
@@ -288,7 +308,7 @@ async function persist(list: StoredSource[]): Promise<SourcesView> {
   await fs.writeFile(tmp, payload, 'utf8');
   await fs.rename(tmp, file);
 
-  cached = null;
+  storeGlobals().cached = null;
   return {
     sources: list.map((source) => ({ ...source })),
     origin: 'file',
@@ -300,8 +320,9 @@ async function persist(list: StoredSource[]): Promise<SourcesView> {
 
 /** 串行执行写操作：前一个失败也要继续排队（否则一次失败会卡死后续所有写） */
 function serializeWrite<T>(fn: () => Promise<T>): Promise<T> {
-  const next = writeChain.then(fn, fn);
-  writeChain = next.then(
+  const g = storeGlobals();
+  const next = g.writeChain.then(fn, fn);
+  g.writeChain = next.then(
     () => undefined,
     () => undefined
   );
@@ -406,6 +427,7 @@ export async function replaceSources(list: StoredSource[]): Promise<SourcesView>
 
 /** 清空模块级缓存（单测用：每个用例指向自己的临时文件） */
 export function resetSourceStoreForTest(): void {
-  cached = null;
-  writeChain = Promise.resolve();
+  const g = storeGlobals();
+  g.cached = null;
+  g.writeChain = Promise.resolve();
 }

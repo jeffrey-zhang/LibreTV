@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { aggregateDetail, aggregateList, decodeAggregatedId } from '@/lib/aggregate';
+import { aggregateDetail, decodeAggregatedId } from '@/lib/aggregate';
+import { aggregateListCached } from '@/lib/aggregate-cache';
 import { guardRequest } from '@/lib/api-guard';
 import { normalizeTitle } from '@/lib/cms-parser';
 import { getSources } from '@/lib/source-store';
@@ -67,8 +68,11 @@ async function resolveRefs(
 
   if (title.length >= MIN_TITLE_LENGTH) {
     try {
-      // 复用聚合搜索（带服务端缓存）：一次拿到同名影片在各站的 id
-      const { items } = await aggregateList(pool, { wd: title, page: 1, timeoutMs: 8000 });
+      // 复用聚合搜索（带服务端缓存）：一次拿到同名影片在各站的 id。
+      // 必须走 aggregateListCached：原来直接调 aggregateList，播放页每次打开都要付一次
+      // 7 源并发搜索（1.6~2.7s）且白白多打 7 个上游请求。pool 子集有独立 srcsHash，
+      // 天然分桶，不会污染发现页/TVBox 的全源缓存。
+      const { items } = await aggregateListCached(pool, { wd: title, page: 1, timeoutMs: 8000 });
       const wanted = normalizeTitle(title);
       const hit =
         items.find((item) => normalizeTitle(item.title) === wanted) ??

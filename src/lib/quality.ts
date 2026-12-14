@@ -242,18 +242,11 @@ export function summarizeQuality(entries: Array<QualityEntry | undefined>): Qual
  * 码率 → 推断高度：部分源站的 master playlist 只给 BANDWIDTH 不给 RESOLUTION。
  * 分层取自常见转码参数，仅供档位标识使用（与 m3u8-parse 的推断表保持一致）。
  */
-export function inferHeightFromBitrate(bandwidth: number): number {
-  const tiers: Array<[number, number]> = [
-    [20_000_000, 4320],
-    [10_000_000, 2160],
-    [5_000_000, 1080],
-    [3_000_000, 720],
-    [1_500_000, 540],
-    [800_000, 480],
-    [400_000, 360],
-  ];
-  for (const [bps, height] of tiers) {
-    if (bandwidth >= bps) return height;
-  }
-  return 240;
-}
+/**
+ * 码率 → 分辨率档位的反推表。
+ *
+ * 这里**不再保留副本**：m3u8-parse.ts 里已有一份完全相同的实现，两份并存时
+ * 任何一次档位调整都会漏改另一处，最终表现为「换源面板说 720P、播放器档位说 1080P」。
+ * 统一从 m3u8-parse 重新导出，调用方无感。
+ */
+export { inferHeightFromBitrate } from './m3u8-parse';

@@ -1,3 +1,4 @@
+import { withHostLimit } from './host-gate';
 import { filterAndPage, loadCatalog } from './bl-catalog';
 import {
   GROUP_BY_ID,
@@ -210,10 +211,10 @@ async function fetchSourceClasses(source: SourceConfig, timeoutMs: number): Prom
   const verdict = await checkSourceUrlAllowed(source.url);
   if (!verdict.ok) throw new Error(verdict.reason);
   const query = new URLSearchParams({ ac: 'list' }).toString();
-  const res = await fetchUpstream(`${source.url}?${query}`, {
-    timeoutMs,
-    headers: cmsRequestHeaders(),
-  });
+  // 走 host-gate：同一采集站的多个镜像域共用配额，避免搜索/聚合/预热同时打满被限流
+  const res = await withHostLimit(source.url, () =>
+    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders() })
+  );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const classes = parseSourceClasses(await res.json());
   // 只有拿到有效 class 才缓存，空结果下不缓存以便下次重试
@@ -221,7 +222,14 @@ async function fetchSourceClasses(source: SourceConfig, timeoutMs: number): Prom
   return classes;
 }
 
-/** 影片 id 的编码：一条影片可能对应多个采集站，用 ~ 连接，站内用最后一个 - 分隔 */
+/**
+ * 影片 id 的编码：一条影片可能对应多个采集站，用 ~ 连接，站内用 `-` 分隔。
+ *
+ * 分隔符约定：`sourceKey` 只允许 `[a-z0-9_]`（source-store 的 KEY_PATTERN 保证），
+ * 因此第一个 `-` 就是分隔符；`vodId` 里可以合法地含 `-`（maccms 的分集/合集 id 很常见）。
+ * 解码必须用 indexOf 而不是 lastIndexOf，否则 `web_ab12-123-1` 会被拆成
+ * sourceKey=`web_ab12-123`（不存在的源）→ 详情静默拿不到线路。
+ */
 export function encodeAggregatedId(refs: Array<{ sourceKey: string; vodId: string }>): string {
   return refs.map((r) => `${r.sourceKey}-${r.vodId}`).join('~');
 }
@@ -230,7 +238,8 @@ export function decodeAggregatedId(id: string): Array<{ sourceKey: string; vodId
   return id
     .split('~')
     .map((part) => {
-      const at = part.lastIndexOf('-');
+      // 从「第一个」分隔符切：sourceKey 不含 `-`，vodId 可以含
+      const at = part.indexOf('-');
       if (at <= 0) return null;
       const sourceKey = part.slice(0, at);
       const vodId = part.slice(at + 1);
@@ -254,10 +263,9 @@ async function fetchSourcePage(
   const verdict = await checkSourceUrlAllowed(source.url);
   if (!verdict.ok) throw new Error(verdict.reason);
   const query = new URLSearchParams({ ac: 'videolist', ...params }).toString();
-  const res = await fetchUpstream(`${source.url}?${query}`, {
-    timeoutMs,
-    headers: cmsRequestHeaders(),
-  });
+  const res = await withHostLimit(source.url, () =>
+    fetchUpstream(`${source.url}?${query}`, { timeoutMs, headers: cmsRequestHeaders() })
+  );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as { pagecount?: unknown };
   const items = parseSearchList(data, source);
@@ -304,6 +312,51 @@ interface PageTask {
  *
  * 合并后按 `time`（vod_time）倒序，缺 time 的置后并保持稳定顺序。
  */
+/**
+ * 聚合的「软死线」（毫秒）：到点就把**已收集到的**结果返回，未完成的源继续在后台跑。
+ *
+ * 两阶段 `Promise.allSettled` 的语义是「等最慢的那个源」：快源的结果被压着，
+ * 冷缓存首次访问的 TTFB 完全由最慢源决定（实测 1.3s~14s 不等）。
+ * 软死线让「快源先出内容」，慢源的结果会在下次请求时命中缓存。
+ *
+ * 0 = 关闭（退回等全部完成）。可用 AGGREGATE_SOFT_DEADLINE_MS 覆盖。
+ */
+const SOFT_DEADLINE_MS = (() => {
+  const raw = Number.parseInt(process.env.AGGREGATE_SOFT_DEADLINE_MS || '', 10);
+  if (!Number.isFinite(raw)) return 4000;
+  return raw >= 0 && raw <= 30_000 ? raw : 4000;
+})();
+
+/** 软死线到点时，已收集条目少于此数就继续等（避免首次启动/上游全慢时返回空列表） */
+const MIN_EARLY_ITEMS = 12;
+
+/**
+ * 最近一次「用户请求」的时间戳（globalThis 共享）。
+ *
+ * 后台预热与用户请求打的是同一批采集站。预热每轮几百个请求，若不分时机，
+ * 用户点开发现页时正好在跟预热抢带宽。预热器据此让路（最近 60s 有用户活动就跳过本轮）。
+ */
+const ACTIVITY_KEY = Symbol.for('libretv.aggregate.activity.v1');
+
+interface ActivityGlobals {
+  lastUserActivityAt: number;
+}
+
+function activityState(): ActivityGlobals {
+  const box = globalThis as unknown as Record<symbol, ActivityGlobals | undefined>;
+  let slot = box[ACTIVITY_KEY];
+  if (!slot) {
+    slot = { lastUserActivityAt: 0 };
+    box[ACTIVITY_KEY] = slot;
+  }
+  return slot;
+}
+
+/** 最近一次前台（非预热）聚合请求的时间戳；0 表示从未有用户请求 */
+export function getLastUserActivityAt(): number {
+  return activityState().lastUserActivityAt;
+}
+
 export async function aggregateList(
   sources: SourceConfig[],
   options: {
@@ -315,10 +368,14 @@ export async function aggregateList(
     /** 目录型分类的年份筛选（'all' / 'y2025' / '2025' / 'yolder'） */
     year?: string;
     timeoutMs?: number;
+    /** 后台任务（定时预热）：不更新「用户活动」时间戳，且会被用户请求让路 */
+    background?: boolean;
   }
 ): Promise<{ items: AggregatedItem[]; page: number; pageCount: number }> {
   const page = Math.max(1, Math.trunc(options.page ?? 1) || 1);
   const timeoutMs = options.timeoutMs ?? 9000;
+  // 前台请求打点：预热器据此判断「最近有没有用户在等」，有就让路
+  if (!options.background) activityState().lastUserActivityAt = Date.now();
   const wd = options.wd?.trim() || undefined;
   const rawCategory = options.categoryId?.trim() || '';
   // 未知分类 ID 视为「最新」，避免把非法 t 透传给采集站
@@ -346,46 +403,72 @@ export async function aggregateList(
   }
 
   const hours = Number.isFinite(options.h) && (options.h as number) > 0 ? String(options.h) : undefined;
-  const tasks: PageTask[] = [];
+
+  /**
+   * 每站一条「流水线」：拿到 class 就立刻发该站的分页请求，
+   * 不再「所有站的第一阶段都完成 → 才开始第二阶段」。
+   * 两阶段 barrier 让总耗时 = 最慢站的 class + 最慢站的分页；流水线后 = 最慢站的两步之和。
+   */
+  const collected: SourcePage[] = [];
+  const pipelines: Array<Promise<void>> = [];
 
   if (categoryId && !wd) {
-    // 分类浏览：按站解析该站自己的数字 t（并发解析，class 列表有 15 分钟缓存）
-    const resolved = await Promise.allSettled(
-      sources.map(async (source) => {
-        const classes = await fetchSourceClasses(source, timeoutMs);
-        return { source, typeIds: resolveCategoryTypeIds(classes, categoryId, { page }) };
-      })
-    );
-    for (const result of resolved) {
-      if (result.status !== 'fulfilled') continue;
-      for (const typeId of result.value.typeIds) {
-        const params: Record<string, string> = { t: typeId, pg: String(page) };
-        if (hours) params.h = hours;
-        tasks.push({ source: result.value.source, params });
-      }
+    for (const source of sources) {
+      pipelines.push(
+        (async () => {
+          const classes = await fetchSourceClasses(source, timeoutMs);
+          const typeIds = resolveCategoryTypeIds(classes, categoryId, { page });
+          if (typeIds.length === 0) return;
+          const pages = await Promise.all(
+            typeIds.map((typeId) => {
+              const params: Record<string, string> = { t: typeId, pg: String(page) };
+              if (hours) params.h = hours;
+              return fetchSourcePage(source, params, timeoutMs);
+            })
+          );
+          collected.push(...pages);
+        })()
+      );
     }
   } else {
-    // 最新 / 搜索：所有站共用同一组参数
+    // 最新 / 搜索：所有站共用同一组参数，直接发分页（不需要先取 class）
     const params: Record<string, string> = { pg: String(page) };
     if (wd) params.wd = wd;
     if (hours) params.h = hours;
-    for (const source of sources) tasks.push({ source, params });
+    for (const source of sources) {
+      pipelines.push(
+        fetchSourcePage(source, params, timeoutMs).then((result) => {
+          collected.push(result);
+        })
+      );
+    }
   }
 
-  if (tasks.length === 0) {
+  if (pipelines.length === 0) {
     return { items: [], page, pageCount: 1 };
   }
 
-  const settled = await Promise.allSettled(
-    tasks.map((task) => fetchSourcePage(task.source, task.params, timeoutMs))
-  );
+  const all = Promise.allSettled(pipelines);
+  if (SOFT_DEADLINE_MS > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SOFT_DEADLINE_MS);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+    await Promise.race([all, deadline]);
+    if (timer) clearTimeout(timer);
+    // 到点但内容太少：说明上游普遍慢，继续等（返回半空列表比等几秒更糟）
+    const collectedItems = collected.reduce((sum, p) => sum + p.items.length, 0);
+    if (collectedItems < MIN_EARLY_ITEMS) await all;
+  } else {
+    await all;
+  }
 
   const merged = new Map<string, AggregatedItem>();
   let pageCount = 1;
-  for (const result of settled) {
-    if (result.status !== 'fulfilled') continue;
-    pageCount = Math.max(pageCount, result.value.pageCount);
-    for (const item of result.value.items) {
+  for (const result of collected) {
+    pageCount = Math.max(pageCount, result.pageCount);
+    for (const item of result.items) {
       if (!item.name) continue;
       const key = groupKey(item.name, item.year);
       const next: AggregatedItem = {

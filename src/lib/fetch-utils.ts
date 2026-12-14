@@ -198,27 +198,81 @@ export async function fetchUpstreamJson<T = unknown>(url: string, options: Fetch
   return data;
 }
 
-/** 内存 TTL 缓存（豆瓣推荐等热点数据） */
-const cache = new Map<string, { value: unknown; expiresAt: number }>();
+/**
+ * 内存 TTL 缓存（豆瓣推荐、采集站 class 列表、画质结论、搜索/详情等热点数据）。
+ *
+ * **状态挂在 globalThis，而不是模块作用域。**
+ * Next 按路由分入口打包：模块级 Map 在每个 bundle 里是独立的一份。于是
+ * `/api/quality`（换源面板）与 `/api/detail/rank`（择优排序）各持一份缓存，
+ * 同一影片的 m3u8 被探测两遍；采集站 class 列表也会在 TVBox 与发现页两个 bundle
+ * 各存一份，上游请求翻倍。aggregate-cache / segment-cache 已用同一套写法，这里对齐。
+ *
+ * 逐出策略是 **LRU + 先清过期**，不再 `clear()` 整体清空：
+ * 原来超过 500 条就全清，会把画质缓存一起清掉 → 换源面板重新探测全部源（源站请求风暴）
+ * → 又填满 → 再清空，形成周期性抖动。
+ */
+const FETCH_CACHE_GLOBALS = Symbol.for('libretv.fetch-cache.v1');
+
+interface FetchCacheEntry {
+  value: unknown;
+  expiresAt: number;
+}
+
+interface FetchCacheGlobals {
+  cache: Map<string, FetchCacheEntry>;
+}
+
+function parseCacheMax(raw: string | undefined, fallback: number): number {
+  const text = raw?.trim();
+  if (!text || !/^\d+$/.test(text)) return fallback;
+  const n = Number(text);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const MAX_CACHE_ENTRIES = parseCacheMax(process.env.FETCH_CACHE_MAX_ENTRIES, 1000);
+
+function cacheStore(): Map<string, FetchCacheEntry> {
+  const box = globalThis as unknown as Record<symbol, FetchCacheGlobals | undefined>;
+  let slot = box[FETCH_CACHE_GLOBALS];
+  if (!slot) {
+    slot = { cache: new Map<string, FetchCacheEntry>() };
+    box[FETCH_CACHE_GLOBALS] = slot;
+  }
+  return slot.cache;
+}
 
 export function getCache<T>(key: string): T | undefined {
+  const cache = cacheStore();
   const entry = cache.get(key);
   if (!entry) return undefined;
   if (Date.now() > entry.expiresAt) {
     cache.delete(key);
     return undefined;
   }
+  // LRU：命中后移到队尾（Map 保持插入序），热点 key 不会被长尾挤掉
+  cache.delete(key);
+  cache.set(key, entry);
   return entry.value as T;
 }
 
 export function setCache(key: string, value: unknown, ttlMs: number): void {
-  if (cache.size > 500) {
-    // 简单防膨胀：超限时清掉最早过期的条目
+  const cache = cacheStore();
+  if (cache.size >= MAX_CACHE_ENTRIES) {
     const now = Date.now();
     for (const [k, v] of cache) {
       if (now > v.expiresAt) cache.delete(k);
     }
-    if (cache.size > 500) cache.clear();
+    // 仍超限就按 LRU 逐个淘汰最旧的，直到腾出位置（绝不整体 clear）
+    while (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next();
+      if (oldest.done) break;
+      cache.delete(oldest.value);
+    }
   }
   cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+/** 清空通用缓存（测试与运维用；生产不要随手调） */
+export function clearFetchCache(): void {
+  cacheStore().clear();
 }

@@ -1,3 +1,5 @@
+import { getLastUserActivityAt } from './aggregate';
+import { runPool } from './concurrency';
 import { aggregateListCached } from './aggregate-cache';
 import { CATEGORY_TREE, GROUP_BY_ID, LEAF_BY_ID } from './categories';
 import { getSources } from './source-store';
@@ -25,7 +27,19 @@ export const DEFAULT_WARM_INTERVAL_SECONDS = 1800;
 /** 预热写入的缓存 TTL 默认 30 分钟（与间隔一致，保证两次预热之间始终命中） */
 export const DEFAULT_WARM_TTL_SECONDS = 1800;
 /** 每个分类预热前 2 页 */
-export const DEFAULT_WARM_PAGES = 2;
+/**
+ * 每个分类默认预热 1 页。
+ *
+ * 2 页 = 9 分类 × 2 页 ×（3 叶子 × 7 源）≈ 378 请求/轮，与用户请求抢带宽。
+ * 1 页足够让「首页第一屏」命中热缓存，翻页本来就是低频操作，留给用户路径。
+ */
+export const DEFAULT_WARM_PAGES = 1;
+
+/** 让路窗口：最近这么久内有用户请求，本轮预热就跳过（毫秒） */
+const WARM_YIELD_WINDOW_MS = (() => {
+  const raw = Number.parseInt(process.env.DISCOVER_WARM_YIELD_MS || '', 10);
+  return Number.isFinite(raw) && raw >= 0 && raw <= 600_000 ? raw : 60_000;
+})();
 /** 预热并发分类数（同时只有 2 个分类在打上游） */
 export const DEFAULT_WARM_CONCURRENCY = 2;
 /** 启动后延迟 10 秒再首轮预热，避免和启动期的其它初始化抢资源 */
@@ -181,6 +195,8 @@ interface WarmRunState {
 interface SchedulerState {
   /** 周期定时器；null = 未启动 */
   timer: ReturnType<typeof setInterval> | null;
+  /** 当前定时器的周期（秒）：运行时改 DISCOVER_WARM_INTERVAL 后据此判断是否要重建 */
+  timerIntervalSeconds: number;
   /** 首轮延迟定时器；null = 无待执行的首轮 */
   startTimer: ReturnType<typeof setTimeout> | null;
   /** 是否有一轮正在执行（防重入） */
@@ -219,6 +235,7 @@ function state(): SchedulerState {
   if (!current) {
     current = {
       timer: null,
+      timerIntervalSeconds: 0,
       startTimer: null,
       running: false,
       config: resolveWarmConfig(),
@@ -242,22 +259,6 @@ function unrefTimer(timer: unknown): void {
   if (timer && typeof timer === 'object' && 'unref' in timer) {
     (timer as { unref: () => void }).unref();
   }
-}
-
-/** 小并发执行器：按顺序取任务，最多 `concurrency` 个在跑 */
-async function runWithConcurrency(tasks: Array<() => Promise<void>>, concurrency: number): Promise<void> {
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const index = cursor;
-      cursor += 1;
-      const task = tasks[index];
-      if (!task) return;
-      await task();
-    }
-  };
-  const workers = Math.max(1, Math.min(concurrency, tasks.length));
-  await Promise.all(Array.from({ length: workers }, worker));
 }
 
 /** 当前预热状态快照（供 /api/status 与排障用） */
@@ -288,6 +289,45 @@ export function getWarmSchedulerStats(): WarmSchedulerStats {
 }
 
 /**
+ * 装上周期定时器。回调里每轮重新读配置，因此运行时把 DISCOVER_WARM_ENABLED 改成 0
+ * 能立即停掉后续执行（不必重启进程）。
+ */
+function armTimer(intervalSeconds: number): void {
+  const current = state();
+  if (current.timer !== null) clearInterval(current.timer);
+  current.timerIntervalSeconds = intervalSeconds;
+  current.timer = setInterval(() => {
+    // 运行时开关：关闭后本轮直接跳过，并由 rescheduleIfNeeded 卸掉定时器
+    if (!resolveWarmConfig().enabled) return;
+    void warmDiscoverCache();
+  }, intervalSeconds * 1000);
+  // 不阻止进程退出（测试/短命进程里不留悬挂句柄）
+  unrefTimer(current.timer);
+}
+
+/**
+ * 每轮结束后对齐「当前环境变量」与「已装的定时器」：
+ * - 关掉了 DISCOVER_WARM_ENABLED → 卸掉定时器（否则会一直空转）
+ * - 改了 DISCOVER_WARM_INTERVAL → 重建定时器（否则周期固化成启动时的值，只能重启）
+ */
+function rescheduleIfNeeded(): void {
+  const current = state();
+  if (current.timer === null) return;
+  const config = resolveWarmConfig();
+  if (!config.enabled) {
+    clearInterval(current.timer);
+    current.timer = null;
+    current.timerIntervalSeconds = 0;
+    console.log('[LibreTV] 分类缓存预热已在运行时关闭（DISCOVER_WARM_ENABLED=0）');
+    return;
+  }
+  if (config.intervalSeconds !== current.timerIntervalSeconds) {
+    armTimer(config.intervalSeconds);
+    console.log(`[LibreTV] 分类缓存预热间隔已更新为 ${config.intervalSeconds}s`);
+  }
+}
+
+/**
  * 启动定时预热（幂等：重复调用只有一个 interval）。
  *
  * @returns 本次是否真的启动了（已启动 / 被 DISCOVER_WARM_ENABLED=0 关闭都返回 false）
@@ -304,11 +344,7 @@ export function startDiscoverWarmScheduler(): boolean {
   // 已有定时器（可能是热重载前的模块实例创建的）→ 直接复用，绝不重复启动
   if (current.timer !== null || current.startTimer !== null) return false;
 
-  current.timer = setInterval(() => {
-    void warmDiscoverCache();
-  }, config.intervalSeconds * 1000);
-  // 不阻止进程退出（测试/短命进程里不留悬挂句柄）
-  unrefTimer(current.timer);
+  armTimer(config.intervalSeconds);
 
   if (config.delaySeconds > 0) {
     current.startTimer = setTimeout(() => {
@@ -335,6 +371,7 @@ export function stopDiscoverWarmScheduler(): void {
     clearInterval(current.timer);
     current.timer = null;
   }
+  current.timerIntervalSeconds = 0;
   if (current.startTimer !== null) {
     clearTimeout(current.startTimer);
     current.startTimer = null;
@@ -385,16 +422,29 @@ export async function warmDiscoverCache(overrides: Partial<WarmConfig> = {}): Pr
       return getWarmSchedulerStats();
     }
 
+    // 让路：最近 60s 有用户请求在等，就把带宽让出去（本轮跳过，下一轮再来）
+    // 只有「定时触发的这一轮」才让路；手动调用（/api/status 之外的管理动作、测试）照常执行
+    if (scheduled && Date.now() - getLastUserActivityAt() < WARM_YIELD_WINDOW_MS) {
+      run.lastSkippedReason = 'user-active';
+      return getWarmSchedulerStats();
+    }
+
     // 每个分类一个任务：分类内串行翻页（同一采集站不并发打），分类间按 concurrency 限流
     const tasks = config.categories.map((categoryId) => async (): Promise<void> => {
       for (let page = 1; page <= config.pages; page += 1) {
         try {
-          await aggregateListCached(
+          const result = await aggregateListCached(
             sources,
-            { categoryId, page },
+            { categoryId, page, background: true },
             { noCache: true, ttlSeconds: config.ttlSeconds }
           );
-          run.lastSuccess += 1;
+          // 按「真的拿到内容」判定成功：allSettled 下即使全部源超时也会 resolve，
+          // 只看「没抛错」会把空结果计成成功，/api/status 的统计就失真了
+          if (result.items.length > 0) run.lastSuccess += 1;
+          else {
+            run.lastFailed += 1;
+            if (run.lastErrors.length < 10) run.lastErrors.push(`${categoryId}#${page}: 返回 0 条`);
+          }
         } catch (error) {
           run.lastFailed += 1;
           if (run.lastErrors.length < 10) {
@@ -404,7 +454,7 @@ export async function warmDiscoverCache(overrides: Partial<WarmConfig> = {}): Pr
       }
     });
 
-    await runWithConcurrency(tasks, config.concurrency);
+    await runPool(tasks, config.concurrency, (task) => task());
   } catch (error) {
     // getSources 之类的整体性失败：记录但不抛出（定时器里抛错会变成 unhandled rejection）
     run.lastSkippedReason = `error: ${errorMessage(error)}`;
@@ -413,6 +463,9 @@ export async function warmDiscoverCache(overrides: Partial<WarmConfig> = {}): Pr
     run.lastDurationMs = Date.now() - startedAt;
     run.lastFinishedAt = new Date().toISOString();
   }
+
+  // 让「运行时改环境变量」在下一轮生效（关开关 / 改间隔都不用重启）
+  rescheduleIfNeeded();
 
   if (run.lastSkippedReason) {
     console.warn(`[LibreTV] 分类缓存预热跳过：${run.lastSkippedReason}`);

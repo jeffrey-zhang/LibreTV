@@ -277,7 +277,10 @@ describe('singleflight（同 key 并发只打一次上游）', () => {
 
     const results = await Promise.all(tasks);
     expect(mockAggregateList).toHaveBeenCalledTimes(1);
-    expect(results.every((r) => r.cache.status === 'MISS')).toBe(true);
+    // 只有 leader 真正回源（MISS）；其余 9 个跟随者复用同一份在途结果，观测上应报 HIT
+    const statuses = results.map((r) => r.cache.status);
+    expect(statuses.filter((s) => s === 'MISS')).toHaveLength(1);
+    expect(statuses.filter((s) => s === 'HIT')).toHaveLength(9);
     expect(results.every((r) => r.items[0].title === '共享结果')).toBe(true);
     expect(getAggregateListCacheStats().inFlight).toBe(0);
   });

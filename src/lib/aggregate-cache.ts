@@ -36,6 +36,8 @@ export interface AggregateListOptions {
   year?: string;
   /** 上游单请求超时（不参与缓存 key） */
   timeoutMs?: number;
+  /** 后台任务标记（定时预热）：不更新用户活动时间戳、会被用户请求让路；不参与缓存 key */
+  background?: boolean;
 }
 
 /** 聚合结果（与 `aggregateList` 的返回值一致） */
@@ -207,6 +209,17 @@ export function buildAggregateListCacheKey(
 }
 
 /** 读缓存：TTL 内返回条目，过期即删除并视为未命中 */
+/**
+ * 下发前克隆一份：缓存里存的 items 与其中 refs 都是共享引用，
+ * 任何人将来写一句 items.sort() 就会把缓存本身改乱。60 条小对象的拷贝成本可忽略。
+ */
+function cloneResult(value: AggregateListResult): AggregateListResult {
+  return {
+    ...value,
+    items: value.items.map((item) => ({ ...item, refs: [...item.refs] })),
+  };
+}
+
 function readCache(
   key: string,
   now: number
@@ -217,10 +230,13 @@ function readCache(
     store.delete(key);
     return undefined;
   }
-  return { value: entry.value, ageSeconds: Math.max(0, Math.round((now - entry.storedAt) / 1000)) };
+  // LRU：命中后移到队尾（Map 保插入序），热点分类不会被长尾搜索挤出
+  store.delete(key);
+  store.set(key, entry);
+  return { value: cloneResult(entry.value), ageSeconds: Math.max(0, Math.round((now - entry.storedAt) / 1000)) };
 }
 
-/** 腾出空间：先清过期条目，仍超限就按插入顺序淘汰最旧的（Map 保序，等价 FIFO） */
+/** 腾出空间：先清过期条目，仍超限就按最久未使用淘汰（readCache 命中会重插，故是 LRU） */
 function evict(now: number): void {
   for (const [key, entry] of store) {
     if (now >= entry.expiresAt) store.delete(key);
@@ -236,7 +252,12 @@ function evict(now: number): void {
 function writeCache(key: string, value: AggregateListResult, ttlMs: number, now: number): void {
   if (ttlMs <= 0) return;
   if (store.size >= MAX_CACHE_ENTRIES) evict(now);
-  store.set(key, { value, expiresAt: now + ttlMs, storedAt: now });
+  // 已有条目的剩余 TTL 更长时沿用（如预热写入的 1800s）：
+  // 用户带 ?nocache=1 调试一次，不该把预热成果降级成默认 90s，否则下一轮预热前一直 MISS。
+  const prev = store.get(key);
+  const remaining = prev ? Math.max(0, prev.expiresAt - now) : 0;
+  const effectiveTtl = Math.max(ttlMs, remaining);
+  store.set(key, { value: cloneResult(value), expiresAt: now + effectiveTtl, storedAt: now });
 }
 
 /** 清空缓存与在途表（测试用） */
@@ -295,6 +316,8 @@ export async function aggregateListCached(
 
   // —— singleflight：同 key 并发只打一次上游 ——
   let task = inFlight.get(key);
+  // 是否为本次请求真正发起回源的 leader（跟随者复用了在途结果，观测上应报 HIT）
+  const joined = task !== undefined;
   if (!task) {
     if (inFlight.size >= MAX_IN_FLIGHT) {
       // 在途请求过多（异常流量/上游极慢）：本次直接回源，不挤进表里加剧拥塞
@@ -322,5 +345,9 @@ export async function aggregateListCached(
   }
 
   const value = await task;
-  return { ...value, cache: { status: 'MISS', ageSeconds: 0, ttlSeconds, key } };
+  // 跟随者复用 leader 的结果，不谎报 MISS（否则 X-Cache 观测会误导排障）
+  return {
+    ...value,
+    cache: { status: joined ? 'HIT' : 'MISS', ageSeconds: 0, ttlSeconds, key },
+  };
 }

@@ -1,5 +1,6 @@
 import { fetchWithSafeRedirects } from './fetch-utils';
-import { getCachedSegment, isCacheableSegment, putCachedSegment } from './segment-cache';
+import { makeAbsolute } from './m3u8';
+import { hasCachedSegment, isCacheableSegment, putCachedSegmentFromStream } from './segment-cache';
 
 /**
  * 服务端预取器（加速器）。
@@ -43,16 +44,22 @@ const MAX_SESSIONS = 4;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
-/** 从播放列表文本里取分片地址（相对地址按 baseUrl 解析）；master 列表返回空 */
+/**
+ * 从播放列表文本里取分片地址（相对地址按 baseUrl 解析）；master 列表返回空。
+ *
+ * 这是**同步的最简提取**：预取器只需要「有哪些分片」，不需要 EXTINF 时长、
+ * AES-128 密钥或 BYTERANGE。完整解析（含这些）在 `m3u8-parse.ts` 的
+ * `parseM3u8Playlist`，两者共用 `makeAbsolute` 做绝对化，避免同一分片在
+ * 「预取侧」与「下载侧」算出两个不同的地址（那会导致缓存永远命中不上）。
+ */
 export function parsePlaylistSegments(text: string, baseUrl: string): string[] {
   if (!text || text.includes('#EXT-X-STREAM-INF')) return [];
   const out: string[] = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
-    try {
-      out.push(new URL(line, baseUrl).href);
-    } catch { /* 非法地址跳过 */ }
+    const absolute = makeAbsolute(line, baseUrl);
+    if (absolute) out.push(absolute);
   }
   return out;
 }
@@ -136,13 +143,16 @@ async function fetchIntoCache(url: string): Promise<void> {
 
 async function fetchOnce(url: string): Promise<void> {
   try {
-    const result = await fetchWithSafeRedirects(url, {
-      headers: { 'User-Agent': UA, Accept: '*/*' },
-      signal: AbortSignal.timeout(SEGMENT_TIMEOUT_MS),
-    });
-    if (!result.res.ok) return;
-    const buf = Buffer.from(await result.res.arrayBuffer());
-    if (buf.byteLength > 0) await putCachedSegment(url, buf);
+    const result = await fetchWithSafeRedirects(
+      url,
+      { headers: { 'User-Agent': UA, Accept: '*/*' } },
+      // 只对响应头限时：预取是后台任务，慢分片应该让它慢慢下完，
+      // 用整链死线会把 15s 内下不完的正常分片丢掉（与代理路径同一口径）。
+      { headerTimeoutMs: SEGMENT_TIMEOUT_MS }
+    );
+    if (!result.res.ok || !result.res.body) return;
+    // 流式写盘：内存占用与分片大小无关，24 路并发也不会堆出百 MB 峰值
+    await putCachedSegmentFromStream(url, result.res.body);
   } catch { /* 单片失败不影响后续 */ }
 }
 
@@ -170,7 +180,8 @@ async function runSession(session: WarmSession): Promise<void> {
       if (!url || !isCacheableSegment(url)) {
         continue;
       }
-      if (await getCachedSegment(url)) {
+      // 只 stat 判断存在性（原来用 getCachedSegment 会把整片读进内存再丢掉）
+      if (await hasCachedSegment(url)) {
         session.done += 1;
         continue;
       }

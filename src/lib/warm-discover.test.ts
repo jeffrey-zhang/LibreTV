@@ -40,13 +40,17 @@ const SOURCES = [
   { key: 'a', name: '源A', url: 'https://a.example.com/api.php/provide/vod' },
 ] as unknown as Awaited<ReturnType<typeof getSources>>['sources'];
 
-/** 预热用的最小成功结果 */
+/**
+ * 预热用的最小成功结果。
+ * items 必须非空：预热现在按「真的拿到内容」判定成功（allSettled 下全部超时也会 resolve，
+ * 只看「没抛错」会把空结果计成成功）。
+ */
 const OK_RESULT = {
-  items: [],
+  items: [{ title: '样例影片', refs: [] }],
   page: 1,
   pageCount: 1,
   cache: { status: 'MISS' as const, ageSeconds: 0, ttlSeconds: 1800, key: 'k' },
-};
+} as unknown as Awaited<ReturnType<typeof aggregateListCached>>;
 
 const WARM_ENV_KEYS = [
   'DISCOVER_WARM_ENABLED',

@@ -1,3 +1,5 @@
+import { withHostLimit } from '@/lib/host-gate';
+import { runPool } from '@/lib/concurrency';
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseSearchList } from '@/lib/cms-parser';
@@ -56,6 +58,37 @@ function isTimeoutError(err: unknown): boolean {
  * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
  * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
  */
+/**
+ * 源级并发上限。
+ *
+ * 原来用 `Promise.all(sources.map(...))`：50 个源 × 每源并行 5 页 = 最多 250 个同时出网请求。
+ * 同一采集站的多个镜像域会被瞬时打满 → 触发限流 → 全部超时 → 用户看到「全部失败」。
+ * 8 是「快源仍然并发、慢源不至于把上游打爆」的折中，可用 SEARCH_CONCURRENCY 覆盖。
+ */
+const SEARCH_CONCURRENCY = (() => {
+  const raw = Number.parseInt(process.env.SEARCH_CONCURRENCY || '', 10);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 50 ? raw : 8;
+})();
+
+/**
+ * 搜索单个源：外层套 host-gate，让「同一采集站的多个镜像」串行排队，
+ * 不同站点之间仍然并行（host-gate 是按 host 分桶的）。
+ */
+async function searchSourceGated(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
+  return withHostLimit(source.url, () => searchSource(source, wd));
+}
+
+/** 兜底失败结果：worker 抛出未捕获异常时也要占位，保持 outcomes 下标对齐 */
+function failedOutcome(source: SourceConfig, error: unknown): SourceSearchOutcome {
+  return {
+    sourceKey: source.key,
+    ok: false,
+    list: [],
+    error: error instanceof Error ? error.message : '搜索失败',
+    ms: 0,
+  };
+}
+
 async function searchSource(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
   const start = Date.now();
   const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
@@ -224,7 +257,15 @@ export async function POST(req: Request) {
 
   const isStream = new URL(req.url).searchParams.get('stream') === '1';
   if (!isStream) {
-    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
+    const outcomes: SourceSearchOutcome[] = new Array(sources.length);
+    await runPool(
+      sources,
+      SEARCH_CONCURRENCY,
+      async (source, index) => {
+        outcomes[index] = await searchSourceGated(source, wd);
+      },
+      { onError: (err, source, index) => { outcomes[index] = failedOutcome(source, err); } }
+    );
     const payload = aggregateOutcomes(outcomes, wd, filterAdult);
     setCache(cacheKey, payload, SEARCH_CACHE_TTL);
     return NextResponse.json(payload);
@@ -245,14 +286,23 @@ export async function POST(req: Request) {
 
       // 逐源结算即推送；outcomes 按下标回填保证聚合顺序稳定
       const outcomes: SourceSearchOutcome[] = new Array(sources.length);
-      await Promise.all(
-        sources.map(async (source, i) => {
-          const outcome = await searchSource(source, wd);
+      await runPool(
+        sources,
+        SEARCH_CONCURRENCY,
+        async (source, i) => {
+          const outcome = await searchSourceGated(source, wd);
           outcomes[i] = outcome;
           // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
           const { list } = aggregateOutcomes([outcome], wd, filterAdult);
           send({ type: 'source', ...outcome, list });
-        })
+        },
+        {
+          onError: (err, source, i) => {
+            const outcome = failedOutcome(source, err);
+            outcomes[i] = outcome;
+            send({ type: 'source', ...outcome, list: [] });
+          },
+        }
       );
 
       const payload = aggregateOutcomes(outcomes, wd, filterAdult);

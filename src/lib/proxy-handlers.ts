@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { checkLiveUrlAllowed, isValidProxyUrl } from '@/lib/ssrf';
@@ -38,6 +39,22 @@ function isSSRFRejection(err: unknown): boolean {
 const TIMEOUT_MS = parseProxyEnvInt(process.env.REQUEST_TIMEOUT, 8000, 1, 120_000);
 const MAX_RETRIES = parseProxyEnvInt(process.env.MAX_RETRIES, 1, 0, 10);
 const HEADER_TIMEOUT_MS = 15_000;
+/**
+ * 分片下载的「无进展」超时（毫秒）。
+ *
+ * 不能用 AbortSignal.timeout 做整链死线：那个计时器拿到响应头后**不会清除**，
+ * 8s 一到掐断的是响应体——采集站单连接限速 200~250KB/s 时，2MB 分片要 8~10s，
+ * 表现为「播到一半卡死/黑屏」，而且越是本分支想加速的慢源越容易踩中。
+ *
+ * 改用看门狗：只要还在持续吐数据就不断续期，只有连续这么久一个字节都没收到才中止。
+ * 慢源正常收流不受影响，真正的挂死连接仍会被回收。
+ */
+const SEGMENT_IDLE_TIMEOUT_MS = parseProxyEnvInt(
+  process.env.SERVER_SEGMENT_IDLE_TIMEOUT_MS,
+  30_000,
+  5_000,
+  300_000
+);
 const UA =
   process.env.USER_AGENT ||
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -61,11 +78,14 @@ function isDoubanHost(host: string): boolean {
  */
 function isAnonymousImageHost(host: string): boolean {
   const h = host.toLowerCase();
-  return (
-    isDoubanHost(h) ||
-    h === 'doubanio.viki.moe' || h.endsWith('.doubanio.viki.moe') ||
-    h === 'bgm.tv' || h.endsWith('.bgm.tv')
-  );
+  if (isDoubanHost(h) || h === 'bgm.tv' || h.endsWith('.bgm.tv')) return true;
+  // 第三方豆瓣图片镜像（热榜 cover_proxy 的兜底来源）。默认放行以保证热榜封面可用，
+  // 但它与豆瓣无关，会扩大匿名可代理范围 —— 不需要热榜镜像的部署可用
+  // ANON_IMAGE_HOSTS="" 显式关掉（或换成自己的镜像域，逗号分隔）。
+  const extra = process.env.ANON_IMAGE_HOSTS;
+  const defaults = ['doubanio.viki.moe'];
+  const hosts = (extra === undefined ? defaults : extra.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
+  return hosts.some((x) => h === x || h.endsWith(`.${x}`));
 }
 
 // 未鉴权的图片等资源也允许走代理（豆瓣防盗链需要 Referer 伪装）；
@@ -209,13 +229,22 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
 }
 
 
-/** 代理请求里的口令参数是否有效（TVBox 等无 cookie 的客户端用） */
+/**
+ * 代理请求里的口令参数是否有效（TVBox 等无 cookie 的客户端用）。
+ *
+ * 用常量时间比较（先各自 sha256 成等长摘要再 timingSafeEqual）：
+ * 直接 `===` 会在首个不同字节处提前返回，理论上可被逐字节试探。
+ * 与 auth.checkPassword 同一套写法。
+ */
 function hasProxyToken(req: Request): boolean {
   try {
     const token = new URL(req.url).searchParams.get('t');
     if (!token) return false;
     const expected = process.env.TVBOX_TOKEN || process.env.PASSWORD || '';
-    return expected.length > 0 && token === expected;
+    if (expected.length === 0) return false;
+    const a = createHash('sha256').update(token).digest();
+    const b = createHash('sha256').update(expected).digest();
+    return timingSafeEqual(a, b);
   } catch {
     return false;
   }
@@ -245,17 +274,33 @@ async function streamAndCacheSegment(url: string): Promise<Response | null> {
   }
 
   let response: Response;
+  // 看门狗：响应头用 headerTimeoutMs 限时，响应体用「无进展」超时兜底（见 SEGMENT_IDLE_TIMEOUT_MS）
+  const controller = new AbortController();
+  let idle: ReturnType<typeof setTimeout> | null = setTimeout(() => controller.abort(), SEGMENT_IDLE_TIMEOUT_MS);
+  (idle as unknown as { unref?: () => void }).unref?.();
+  const kickIdle = (): void => {
+    if (idle) clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), SEGMENT_IDLE_TIMEOUT_MS);
+    (idle as unknown as { unref?: () => void }).unref?.();
+  };
+  const clearIdle = (): void => {
+    if (idle) clearTimeout(idle);
+    idle = null;
+  };
   try {
-    const result = await fetchWithSafeRedirects(url, {
-      headers: { 'User-Agent': UA, Accept: '*/*' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
+    const result = await fetchWithSafeRedirects(
+      url,
+      { headers: { 'User-Agent': UA, Accept: '*/*' }, signal: controller.signal },
+      { headerTimeoutMs: HEADER_TIMEOUT_MS }
+    );
     response = result.res;
   } catch {
+    clearIdle();
     slot.finish();
     return null;
   }
   if (!response.ok || !response.body) {
+    clearIdle();
     slot.finish();
     return null;
   }
@@ -264,14 +309,16 @@ async function streamAndCacheSegment(url: string): Promise<Response | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
+    async pull(out) {
       try {
         const { done, value } = await reader.read();
         if (done) {
-          controller.close();
+          clearIdle();
+          out.close();
           if (total > 0 && total <= MAX_TEE_BYTES) {
-            // 写盘完成后才唤醒等待者：它们重查缓存即可命中，不再各自回源
-            void putCachedSegment(url, Buffer.concat(chunks.map((c) => Buffer.from(c))))
+            // Buffer.concat(chunks, total) 直接按总长分配一次：不用先 map 复制每个 chunk，
+            // 单分片内存峰值从「3 份」降到「2 份」（原缓冲 + 结果），见 R3。
+            void putCachedSegment(url, Buffer.concat(chunks, total))
               .then(slot.finish, slot.finish);
           } else {
             slot.finish();
@@ -279,23 +326,29 @@ async function streamAndCacheSegment(url: string): Promise<Response | null> {
           return;
         }
         if (value) {
-          // 收到第一块有效数据 = 响应体在正常消费，立刻撤掉 15s 悬挂兜底。
+          // 收到第一块有效数据 = 响应体在正常消费，立刻撤掉 15s 悬挂兜底，并续期无进展看门狗。
           // 慢源单片可能 >15s，若让兜底定时器提前 finish()，follower 会误判未命中而重复回源。
-          if (value.byteLength > 0) slot.cancelGuard();
-          if (total <= MAX_TEE_BYTES) {
+          if (value.byteLength > 0) {
+            slot.cancelGuard();
+            kickIdle();
+          }
+          // 按「加进来会不会超上限」判断，避免把 32MB 攒成 37MB
+          if (total + value.byteLength <= MAX_TEE_BYTES) {
             chunks.push(value);
             total += value.byteLength;
           }
-          controller.enqueue(value);
+          out.enqueue(value);
         }
       } catch (err) {
+        clearIdle();
         slot.finish();
-        controller.error(err);
+        out.error(err);
       }
     },
     cancel(reason) {
       // 客户端断开（拖动、切集）：停止读上游，已经攒到的部分不再写缓存。
       // 同时唤醒等待者，别让它们白等（它们会走各自的回源）。
+      clearIdle();
       void reader.cancel(reason).catch(() => {});
       slot.finish();
     },

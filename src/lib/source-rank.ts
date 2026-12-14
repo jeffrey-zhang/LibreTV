@@ -1,4 +1,5 @@
 import type { AggregatedPlay } from './aggregate';
+import { runPool } from './concurrency';
 import { fetchUpstream } from './fetch-utils';
 import { qualityCacheKey, readQualityCache, writeQualityCache } from './quality-cache';
 import { parseBestHeight, probeHeaders, readTextPrefix } from './quality-probe';
@@ -180,19 +181,6 @@ async function probeSource(
 
   inflight.set(key, task);
   return task;
-}
-
-/** 定长并发池：worker 自行兜住异常，池子不会因为单条失败中断 */
-async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
-  let cursor = 0;
-  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const index = cursor++;
-      if (index >= items.length) return;
-      await worker(items[index]);
-    }
-  });
-  await Promise.all(lanes);
 }
 
 interface ProbeTarget {

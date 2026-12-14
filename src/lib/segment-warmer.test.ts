@@ -8,6 +8,12 @@ vi.mock('./segment-cache', () => ({
   putCachedSegment: async (url: string, data: Buffer) => {
     cacheStore.set(url, data);
   },
+  // 预取器现在用 stat 判存在性 + 流式写盘（避免整片进内存），mock 要跟着提供这两个出口
+  hasCachedSegment: async (url: string) => cacheStore.has(url),
+  putCachedSegmentFromStream: async (url: string, body: ReadableStream<Uint8Array>) => {
+    const buf = Buffer.from(await new Response(body).arrayBuffer());
+    if (buf.byteLength > 0) cacheStore.set(url, buf);
+  },
 }));
 
 import { fetchWithSafeRedirects } from './fetch-utils';

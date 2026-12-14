@@ -4,7 +4,7 @@ import {
   parseMp4VideoResolution,
   parseTsVideoResolution,
 } from './codec-parse';
-import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from './cms-parser';
+import { cmsRequestHeaders, parseDetailPageHtml, tryParseDetail } from './cms-parser';
 import { fetchUpstream } from './fetch-utils';
 import { inferHeightFromBitrate } from './quality';
 import { checkUpstreamAllowed } from './ssrf';
@@ -279,12 +279,9 @@ async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSign
   const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
   const res = await fetchUpstream(api, { timeoutMs: 6000, headers: cmsRequestHeaders(), signal });
   if (res.ok) {
-    try {
-      const detail = parseDetail(await res.json(), source);
-      if (detail.episodes.length > 0) return detail.episodes;
-    } catch {
-      // 列表接口无内容 → 继续尝试详情页
-    }
+    const detail = tryParseDetail(await res.json(), source);
+    if (detail && detail.episodes.length > 0) return detail.episodes;
+    // 列表接口无内容 → 继续尝试详情页
   }
 
   // detail 缺失时用接口地址的 origin 推导详情页根地址（与 /api/detail 的推导口径一致）

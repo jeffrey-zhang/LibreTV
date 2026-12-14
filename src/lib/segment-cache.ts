@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, readdir, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -51,8 +52,54 @@ export function isCacheableSegment(url: string): boolean {
   return SEGMENT_EXT.test(url);
 }
 
+/**
+ * 一次性签名参数：每次刷新都会变，留在 key 里会让同一分片永远 MISS。
+ *
+ * 大量 CDN 的分片地址带 `?auth_key=...&expires=...&sign=...`（或 m3u8 里每刷新一次就换的
+ * token）。用完整 URL 做哈希 → 同一集的 N 份副本各自占配额，把真正能复用的条目 LRU 挤出去，
+ * 本分支的核心卖点（服务端缓存 + 预取）在这类源上完全失效。
+ * 可用 SERVER_CACHE_KEY_STRIP 覆盖（正则源码，不区分大小写）。
+ */
+const DEFAULT_STRIP_PARAMS = [
+  'expires', 'expire', 'exp', 'auth_key', 'authkey', 'auth-token',
+  'sign', 'signature', 'sig', 'token', 'access_token',
+  'wssecret', 'wssecret2', 'wstime', 'txsecret', 'txsig', 'txsecretkey', 'timestamp',
+];
+
+function stripParamMatcher(): RegExp {
+  const custom = process.env.SERVER_CACHE_KEY_STRIP?.trim();
+  if (custom) {
+    try {
+      return new RegExp(custom, 'i');
+    } catch {
+      // 配错正则不能让缓存整体失效，退回默认
+    }
+  }
+  return new RegExp(`^(${DEFAULT_STRIP_PARAMS.join('|')})$`, 'i');
+}
+
+const STRIP_PARAM_RE = stripParamMatcher();
+
+/** 生成缓存 key 前把 URL 归一化：去掉一次性签名参数、排序查询串 */
+function normalizeUrlForCache(url: string): string {
+  try {
+    const u = new URL(url);
+    if (u.searchParams.size === 0) return url;
+    const drop: string[] = [];
+    for (const name of u.searchParams.keys()) {
+      if (STRIP_PARAM_RE.test(name)) drop.push(name);
+    }
+    if (drop.length === 0) return url;
+    for (const name of drop) u.searchParams.delete(name);
+    u.searchParams.sort();
+    return u.toString();
+  } catch {
+    return url; // 非标准 URL 原样使用
+  }
+}
+
 function keyOf(url: string): string {
-  return createHash('sha256').update(url).digest('hex').slice(0, 40);
+  return createHash('sha256').update(normalizeUrlForCache(url)).digest('hex').slice(0, 40);
 }
 
 function fileOf(url: string): string {
@@ -111,6 +158,34 @@ export async function getCachedSegment(url: string): Promise<Buffer | null> {
 }
 
 /**
+ * 只判断「是否已缓存且未过期」，不读分片内容。
+ *
+ * 预取器原来用 getCachedSegment 做存在性判断，等于把整片（≤32MB）读进内存再丢掉；
+ * 24 路并发预取时纯浪费 I/O 与内存带宽，磁盘慢的机器上预取吞吐被自己拖垮。
+ * 这里只 stat 一次（外加读一个小 meta），顺带完成 TTL 判定。
+ */
+export async function hasCachedSegment(url: string): Promise<boolean> {
+  if (!isCacheableSegment(url)) return false;
+  const file = fileOf(url);
+  try {
+    await stat(file);
+  } catch {
+    return false;
+  }
+  if (CACHE_TTL_MS > 0) {
+    const meta = await readMeta(metaOf(url));
+    if (meta && Date.now() - meta.writtenAt > CACHE_TTL_MS) {
+      void Promise.all([unlink(file).catch(() => {}), unlink(metaOf(url)).catch(() => {})]);
+      return false;
+    }
+  }
+  // 命中就刷新 mtime（LRU 语义），失败不影响判定
+  const now = new Date();
+  void utimes(file, now, now).catch(() => {});
+  return true;
+}
+
+/**
  * 缓存状态挂在 globalThis 上，而不是模块作用域。
  *
  * Next 按路由分入口打包：预热器、代理、/api/status 可能落在不同 bundle 里，
@@ -127,6 +202,14 @@ interface SegmentCacheGlobals {
   evictChain: Promise<void>;
   /** 上次淘汰开始时间，用于防抖 */
   lastEvictMs: number;
+  /** 完整 Buffer 加载器的去重表（同分片并发只回源一次） */
+  inflight: Map<string, Promise<Buffer | null>>;
+  /** 流式路径的在途登记表（只共享完成信号，不共享响应流） */
+  inflightWrites: Map<string, Promise<void>>;
+  /** 是否正在重扫磁盘：扫描窗口内的写入增量先记到 pendingBytes，扫完补回 */
+  scanning: boolean;
+  /** 扫描窗口内新增的字节（避免收尾重扫把并发写入的增量覆盖掉） */
+  pendingBytes: number;
   /** 定期清理定时器是否已启动 */
   timerStarted: boolean;
 }
@@ -135,7 +218,16 @@ function getGlobals(): SegmentCacheGlobals {
   const root = globalThis as unknown as Record<symbol, SegmentCacheGlobals | undefined>;
   let g = root[GLOBALS_KEY];
   if (!g) {
-    g = { totalBytes: -1, evictChain: Promise.resolve(), lastEvictMs: 0, timerStarted: false };
+    g = {
+      totalBytes: -1,
+      evictChain: Promise.resolve(),
+      lastEvictMs: 0,
+      inflight: new Map<string, Promise<Buffer | null>>(),
+      inflightWrites: new Map<string, Promise<void>>(),
+      scanning: false,
+      pendingBytes: 0,
+      timerStarted: false,
+    };
     root[GLOBALS_KEY] = g;
   }
   return g;
@@ -169,6 +261,37 @@ async function scanTotal(): Promise<number> {
   }
 }
 
+/** 写入成功后记账：扫描窗口内先挂账，扫完由 rescanTotal 补回 */
+function accountWrite(delta: number): void {
+  if (delta === 0) return;
+  const g = getGlobals();
+  if (g.scanning) {
+    g.pendingBytes += delta;
+    return;
+  }
+  if (g.totalBytes >= 0) g.totalBytes += delta;
+}
+
+/**
+ * 重扫磁盘并校准 totalBytes。
+ *
+ * 扫描期间若有并发写入完成（putCachedSegment 累加），直接覆盖会把那部分增量丢掉，
+ * 内存值偏低 → 短暂超限。用 scanning/pendingBytes 记账，扫完把窗口内的增量补回。
+ */
+async function rescanTotal(): Promise<number> {
+  const g = getGlobals();
+  g.scanning = true;
+  try {
+    const scanned = await scanTotal();
+    const pending = g.pendingBytes;
+    g.pendingBytes = 0;
+    g.totalBytes = Math.max(0, scanned + pending);
+    return g.totalBytes;
+  } finally {
+    g.scanning = false;
+  }
+}
+
 async function currentTotal(): Promise<number> {
   const g = getGlobals();
   if (g.totalBytes >= 0) return g.totalBytes;
@@ -196,14 +319,12 @@ async function evictIfNeeded(): Promise<void> {
   const g = getGlobals();
   let total = g.totalBytes;
   if (total < 0) {
-    total = await scanTotal();
-    g.totalBytes = total;
+    total = await rescanTotal();
   }
   if (total <= MAX_CACHE_BYTES) return;
 
   // 超限：强制重扫，把内存值对齐真实磁盘（多入口累加、删除失败都会造成偏差）
-  total = await scanTotal();
-  g.totalBytes = total;
+  total = await rescanTotal();
   if (total <= MAX_CACHE_BYTES) return;
 
   const dirPath = cacheDir();
@@ -254,7 +375,7 @@ async function evictIfNeeded(): Promise<void> {
     }
   }
   // 收尾再扫一次：删除失败的文件仍占空间，内存值必须与真实磁盘一致
-  g.totalBytes = await scanTotal();
+  await rescanTotal();
 }
 
 /**
@@ -327,8 +448,7 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
     metaWritten = true;
     await rename(tmpFile, finalFile);
     tmpCreated = false;
-    const g = getGlobals();
-    if (g.totalBytes >= 0) g.totalBytes += data.byteLength - previousSize;
+    accountWrite(data.byteLength - previousSize);
     scheduleEvict();
   } catch {
     // 写入失败：清掉临时文件与刚写出的 meta，避免半截内容被当命中或误导 TTL 判定
@@ -337,8 +457,75 @@ export async function putCachedSegment(url: string, data: Buffer): Promise<void>
   }
 }
 
+/**
+ * 流式写入缓存：边读上游响应体边写临时文件，**内存占用与分片大小无关**（恒定一个小 buffer）。
+ *
+ * 预取器原来用 `arrayBuffer()` 把整片读进内存再写盘：24 路并发 × 5MB 分片 = 120MB 常驻峰值，
+ * 遇到大分片可到 GB 级，512MB 容器会直接 OOM（进程崩溃 = 全站不可用）。
+ *
+ * 与 putCachedSegment 共用同一套「tmp + rename 原子替换」语义：读者只会看到完整文件。
+ * 超过单条目上限（32MB）或空响应时放弃缓存并清理临时文件，不影响调用方的播放。
+ */
+export async function putCachedSegmentFromStream(
+  url: string,
+  body: ReadableStream<Uint8Array>
+): Promise<void> {
+  if (!isCacheableSegment(url)) {
+    await body.cancel().catch(() => {});
+    return;
+  }
+  const dirPath = cacheDir();
+  const finalFile = fileOf(url);
+  const metaFile = metaOf(url);
+  const tmpFile = path.join(dirPath, `${path.basename(finalFile)}.${process.pid}.${randomUUID()}.tmp`);
+  let written = 0;
+  let previousSize = 0;
+  let metaWritten = false;
+  try {
+    await mkdir(dirPath, { recursive: true });
+    try {
+      previousSize = (await stat(finalFile)).size;
+    } catch { /* 首次写入 */ }
+
+    const ws = createWriteStream(tmpFile);
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        written += value.byteLength;
+        if (written > MAX_ENTRY_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('分片超过单条目上限，放弃缓存');
+        }
+        // 背压：内核缓冲区满时等 drain，避免把整片堆在用户态内存里
+        if (!ws.write(value)) {
+          await new Promise<void>((resolve) => ws.once('drain', () => resolve()));
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        ws.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+    } catch (err) {
+      ws.destroy();
+      throw err;
+    }
+    if (written === 0) throw new Error('空响应不缓存');
+
+    await writeFile(metaFile, JSON.stringify({ writtenAt: Date.now(), bytes: written } satisfies SegmentMeta));
+    metaWritten = true;
+    await rename(tmpFile, finalFile);
+    accountWrite(written - previousSize);
+    scheduleEvict();
+  } catch {
+    await unlink(tmpFile).catch(() => {});
+    // 只清理本次写出的 meta：旧正文还在时不能把它唯一的 TTL 依据删掉
+    if (metaWritten) await unlink(metaFile).catch(() => {});
+  }
+}
+
 /** 同一分片的并发请求只回源一次（两台设备同时看同一集时尤其明显） */
-const inflight = new Map<string, Promise<Buffer | null>>();
 
 /**
  * 完整 Buffer 加载器的 singleflight：后到的请求直接复用首个请求的结果。
@@ -346,6 +533,7 @@ const inflight = new Map<string, Promise<Buffer | null>>();
  * 流式路径请用下面的 joinSegmentFetch（只共享完成信号，不共享响应流）。
  */
 export function fetchSegmentOnce(url: string, loader: () => Promise<Buffer | null>): Promise<Buffer | null> {
+  const { inflight } = getGlobals();
   const existing = inflight.get(url);
   if (existing) return existing;
   const task = loader().finally(() => {
@@ -367,8 +555,6 @@ export interface SegmentFetchSlot {
   cancelGuard: () => void;
 }
 
-const inflightWrites = new Map<string, Promise<void>>();
-
 /**
  * 流式分片回源的 singleflight 登记（不复制响应流）。
  *
@@ -379,6 +565,7 @@ const inflightWrites = new Map<string, Promise<void>>();
  */
 export function joinSegmentFetch(url: string): SegmentFetchSlot {
   const noop = (): void => {};
+  const { inflightWrites } = getGlobals();
   const existing = inflightWrites.get(url);
   if (existing) return { leader: false, done: existing, finish: noop, cancelGuard: noop };
   let resolveDone: () => void = () => {};

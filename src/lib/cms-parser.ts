@@ -78,14 +78,20 @@ export function extractM3u8FromText(text: string): string[] {
   return matches.map((link) => link.replace(/^\$/, ''));
 }
 
-/** 详情 JSON 响应 → 统一详情 */
-export function parseDetail(
+/**
+ * 详情 JSON 响应 → 统一详情；拿不到有效内容时返回 `null` 而不是抛异常。
+ *
+ * 原来用 throw 表示「这个源没有这条资源」，而所有消费方都是 `catch {}` 当「没数据」，
+ * 于是「上游返回了非预期格式」与「确实没有这条资源」在日志与排障时无法区分
+ * （proxy-handlers 对 SSRF 拒绝专门做了区分，这里没有）。用返回值表达「没有」更准确。
+ */
+export function tryParseDetail(
   data: unknown,
   source: { key: string; name: string; url: string }
-): VideoDetail {
+): VideoDetail | null {
   const d = data as { list?: Record<string, unknown>[] };
   if (!d || !Array.isArray(d.list) || d.list.length === 0) {
-    throw new Error('获取到的详情内容无效');
+    return null;
   }
   const vod = d.list[0];
   let episodes = extractEpisodesFromPlayUrl(String(vod.vod_play_url ?? ''));
@@ -109,6 +115,19 @@ export function parseDetail(
       sourceUrl: source.url,
     },
   };
+}
+
+/**
+ * 兼容旧调用方的抛错版本：内部走 tryParseDetail。
+ * 新代码请直接用 tryParseDetail —— 用返回值表达「没有数据」，别用异常做控制流。
+ */
+export function parseDetail(
+  data: unknown,
+  source: { key: string; name: string; url: string }
+): VideoDetail {
+  const detail = tryParseDetail(data, source);
+  if (!detail) throw new Error('获取到的详情内容无效');
+  return detail;
 }
 
 function str(v: unknown): string | undefined {

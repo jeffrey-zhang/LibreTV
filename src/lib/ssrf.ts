@@ -89,7 +89,16 @@ export function isValidProxyUrl(urlString: string): boolean {
   }
 }
 
-/** DNS 解析后校验目标主机名是否解析到内网/保留地址 */
+/**
+ * DNS 解析后校验目标主机名是否解析到内网/保留地址。
+ *
+ * 解析失败时的取向取决于部署形态：
+ * - **配置了出网代理**（HTTPS_PROXY 等）：连接层 SSRF 校验整层失效（TCP 与域名都由代理
+ *   建立/解析），只剩这一道应用层校验。此时必须 **fail-closed** —— 否则攻击者控制的域名
+ *   在预检时解析失败（NXDOMAIN/超时）而代理侧解析成功，就能绕过校验读到内网。
+ * - **直连部署**：连接层 `safeLookup` 会在真正建连时按解析结果复查，这里 fail-open
+ *   可以让「DNS 抖动」不至于把整个站点打成 403。
+ */
 export async function isBlockedByDNS(urlString: string): Promise<boolean> {
   try {
     const hostname = stripBrackets(new URL(urlString).hostname);
@@ -99,7 +108,11 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
     const result = await dns.lookup(hostname, { all: true });
     return result.some((r) => isPrivateIP(r.address));
   } catch {
-    return false; // 解析失败不阻断，交给后续请求处理
+    // 代理模式下连接层不再复查，解析失败一律视为不可信
+    if (getUpstreamProxyUrl() === null) return false;
+    // 逃生阀：代理侧 DNS 与本地不一致（企业内网域名、代理自带解析器）时，
+    // 部署者可显式设 SSRF_DNS_FAIL_OPEN=1 放宽。默认关闭——安全优先。
+    return process.env.SSRF_DNS_FAIL_OPEN !== '1';
   }
 }
 

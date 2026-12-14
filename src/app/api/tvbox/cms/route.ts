@@ -6,6 +6,7 @@ import {
   encodeAggregatedId,
 } from '@/lib/aggregate';
 import { aggregateListCached } from '@/lib/aggregate-cache';
+import { runPool } from '@/lib/concurrency';
 import { jsonResponseWithCache, resolveCacheVisibility } from '@/lib/http-cache';
 import { getSources } from '@/lib/source-store';
 import {
@@ -116,23 +117,32 @@ export async function GET(req: Request) {
   //   切勿改回 `ac === 'detail' || ids`。
   if (ids) {
     const idList = ids.split(',').map((s) => s.trim()).filter(Boolean);
-    const list: Record<string, unknown>[] = [];
-    for (const id of idList) {
+    /**
+     * 批量详情并发处理（上限 3）。
+     *
+     * 原来逐个 id 串行 `await`：TVBox 一次请求 5 个 id 时最坏 5 ×（详情 10s + 探测 3s），
+     * OkHttp 默认读超时 10s 早就判定失败，表现为电视端「详情页一直转圈」。
+     * 批量场景对单条画质不敏感，探测预算同步收窄，把时间留给「拿到线路」本身。
+     */
+    const detailConcurrency = idList.length > 1 ? Math.min(3, idList.length) : 1;
+    const probeBudget = idList.length > 1 ? Math.min(rankProbeBudgetMs(), 1200) : rankProbeBudgetMs();
+    const slots: Array<Record<string, unknown> | null> = new Array(idList.length).fill(null);
+    await runPool(idList, detailConcurrency, async (id, slotIndex) => {
       const refs = decodeAggregatedId(id);
-      if (refs.length === 0) continue;
+      if (refs.length === 0) return;
       const { info, plays } = await aggregateDetail(sources, refs);
-      if (!info) continue;
+      if (!info) return;
       // 按「清晰度优先、同清晰度速度优先」排序：TVBox 默认播第一条线路，
       // 排好序等于让电视端直接命中最优源。探测有预算（RANK_PROBE_BUDGET_MS），
       // 不可用的源仍保留在列表末尾——不能让电视端「看不到这条线路」。
       const ordered = rankEnabled()
         ? await rankSources(sources, plays, {
             vodIds: Object.fromEntries(refs.map((ref) => [ref.sourceKey, ref.vodId])),
-            probeBudget: rankProbeBudgetMs(),
+            probeBudget,
             maxCandidates: rankMaxCandidates(),
           })
         : plays.map((play, index) => ({ ...play, score: -index }));
-      list.push({
+      slots[slotIndex] = {
         vod_id: id,
         vod_name: info.title || '',
         vod_pic: info.cover || '',
@@ -153,8 +163,10 @@ export async function GET(req: Request) {
               .join('#')
           )
           .join('$$$'),
-      });
-    }
+      };
+    });
+    // 按下标回填保证顺序与请求一致；失败/无资源的 id 直接略过（不留空洞）
+    const list = slots.filter((item): item is Record<string, unknown> => item !== null);
     return NextResponse.json({
       code: 1,
       msg: '数据列表',
