@@ -100,6 +100,50 @@ export interface QualityProbeResult {
   error?: string;
 }
 
+// —— 多源测速择优 ——
+
+/**
+ * 排序后的一条来源。
+ *
+ * 排序口径（严格按此）：清晰度降序 → 同清晰度首字节耗时升序 → 未探测/未知清晰度排已知之后
+ * → 不可用永远排最后 → 同分保持原始顺序。`score` 是这套规则的数值化结果，越大越优。
+ */
+export interface RankedSource {
+  sourceKey: string;
+  sourceName: string;
+  episodes: string[];
+  /** 探测到的清晰度（视频高度像素），未知则 undefined */
+  height?: number;
+  /** 首字节时间（毫秒），探测失败/未探测则 undefined */
+  ttfbMs?: number;
+  /** 排序分：越大越优 */
+  score: number;
+  /** 是否可用（探测失败/超时标记为 false） */
+  available: boolean;
+  /** 失败原因（available=false 时） */
+  error?: string;
+  /** 是否真的探测过：false = 探测预算内没轮上（仍可用，只是没有清晰度/速度数据） */
+  probed: boolean;
+  /** 该源对应的影片 id（跨源 id 不同，自动 fallback 跳转时要用） */
+  vodId?: string;
+  /** 源配置（前端 fallback 到「本地未收录的源」时用来重建 SourceConfig） */
+  sourceUrl?: string;
+  sourceDetail?: string;
+}
+
+/** /api/detail/rank 响应 */
+export interface DetailRankResponse {
+  items: RankedSource[];
+  /** 服务端本次排序总耗时（含聚合详情 + 探测），毫秒 */
+  probeMs: number;
+  /** 是否启用了自动择优（RANK_ENABLED=0 时为 false，前端据此退回原行为） */
+  enabled: boolean;
+  /** 起播超基准则自动切源的阈值（RANK_FALLBACK_MS），毫秒；0 表示关闭 */
+  fallbackMs: number;
+  /** 影片元信息（取第一条成功线路的），前端标题/封面兜底用 */
+  info?: VideoInfo | null;
+}
+
 // —— API 响应结构 ——
 
 export interface SearchResponse {

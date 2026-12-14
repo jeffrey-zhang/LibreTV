@@ -106,6 +106,10 @@ beforeEach(async () => {
   delete process.env.DISCOVER_CACHE_TTL;
   delete process.env.PASSWORD;
   delete process.env.DISABLE_AUTH;
+  // 默认关闭择优探测：本文件的用例都不测排序，关掉可避免详情分支去拉 m3u8（省几秒）。
+  // 需要测排序的用例在自身内部删掉这个开关（见文件末尾的「详情分支按择优排序」）。
+  process.env.RANK_ENABLED = '0';
+  process.env.RANK_PROBE_BUDGET_MS = '1000';
   // 内容缓存是模块级单例：每个用例从干净状态起步
   resetAggregateListCacheForTest();
   resetSourceStoreForTest();
@@ -122,6 +126,8 @@ afterEach(async () => {
   delete process.env.DISCOVER_CACHE_TTL;
   delete process.env.PASSWORD;
   delete process.env.DISABLE_AUTH;
+  delete process.env.RANK_ENABLED;
+  delete process.env.RANK_PROBE_BUDGET_MS;
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -254,6 +260,83 @@ describe('GET /api/tvbox/cms', () => {
     const res = await GET(makeRequest('ac=list&t=movie_action&pg=1'));
     const data = (await res.json()) as { list: Array<{ vod_id: string }> };
     expect(data.list.some((item) => item.vod_id.includes(added.key))).toBe(true);
+  });
+});
+
+describe('GET /api/tvbox/cms 详情分支按择优排序', () => {
+  /** 双源 + 按源域名返回不同清晰度的 m3u8（不碰真实网络） */
+  function installRankingMock(heights: Record<string, number>) {
+    const fn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      if (url.includes('ac=videolist') && url.includes('ids=')) {
+        // 每个源返回自己域名下的分集地址，探测结果才能分别落到各自源上
+        const host = new URL(url).hostname;
+        return json({
+          code: 1,
+          list: [
+            {
+              vod_id: 123,
+              vod_name: '测试片',
+              vod_play_url: `第1集$https://cdn.example.com/${host}/1.m3u8`,
+            },
+          ],
+        });
+      }
+      if (url.endsWith('.m3u8')) {
+        // 源域名放在路径里（cdn 域名是共用的），据此区分不同源的清晰度
+        const key = new URL(url).pathname.split('/').filter(Boolean)[0];
+        const height = heights[key];
+        if (!height) return new Response('nope', { status: 404 });
+        return new Response(
+          `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x${height}\nindex.m3u8\n`
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  }
+
+  const TWO_SOURCES = JSON.stringify([
+    { name: 'A源', url: 'https://a-rank.example.com/api.php' },
+    { name: 'B源', url: 'https://b-rank.example.com/api.php' },
+  ]);
+
+  it('vod_play_from 第一项是最高清晰度的源，且 $$$ / # / 第N集$ 格式不变', async () => {
+    process.env.DEFAULT_SOURCES = TWO_SOURCES;
+    delete process.env.RANK_ENABLED;
+    installRankingMock({ 'a-rank.example.com': 480, 'b-rank.example.com': 1080 });
+
+    const res = await GET(makeRequest('ac=detail&ids=env_0-123~env_1-123'));
+    const data = (await res.json()) as {
+      list: Array<{ vod_play_from: string; vod_play_url: string }>;
+    };
+    const vod = data.list[0];
+
+    expect(vod.vod_play_from.split('$$$')).toEqual(['B源', 'A源']);
+    const lines = vod.vod_play_url.split('$$$');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^第1集\$https:\/\/local\.test\/api\/tvbox\/play\?u=/);
+    // 不可用源仍在线路列表里（这里是两条都可用，只锁数量与格式）
+    expect(lines[1]).toContain('a-rank.example.com');
+  });
+
+  it('RANK_ENABLED=0 时保持详情原始顺序且不探测', async () => {
+    process.env.DEFAULT_SOURCES = TWO_SOURCES;
+    process.env.RANK_ENABLED = '0';
+    const fetchSpy = installRankingMock({ 'a-rank.example.com': 480, 'b-rank.example.com': 1080 });
+
+    const res = await GET(makeRequest('ac=detail&ids=env_0-123~env_1-123'));
+    const data = (await res.json()) as { list: Array<{ vod_play_from: string }> };
+
+    expect(data.list[0].vod_play_from.split('$$$')).toEqual(['A源', 'B源']);
+    const calledUrls = fetchSpy.mock.calls.map((call) => String(call[0]));
+    expect(calledUrls.some((url) => url.endsWith('.m3u8'))).toBe(false);
   });
 });
 

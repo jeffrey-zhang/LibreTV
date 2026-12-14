@@ -1,7 +1,12 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { getCache, setCache } from '@/lib/fetch-utils';
 import { withHostLimit } from '@/lib/host-gate';
+import {
+  readQualityCache,
+  qualityCacheKey,
+  writeQualityCache,
+  type QualityCacheValue,
+} from '@/lib/quality-cache';
 import { probeQuality } from '@/lib/quality-probe';
 import type { QualityProbeItem, QualityProbeResult } from '@/lib/types';
 
@@ -21,16 +26,11 @@ const MAX_ITEMS = 50;
  */
 const CONCURRENCY = 3;
 
-/** 探测成功缓存 30 分钟：源站短期内不会给同一部剧换片源 */
-const OK_CACHE_TTL = 30 * 60 * 1000;
-
-/** 失败结果短缓存：避免每个用户每次展开都去白打一遍已经挂掉的源 */
-const FAIL_CACHE_TTL = 2 * 60 * 1000;
-
-interface CachedProbe {
-  height?: number;
-  error?: string;
-}
+/**
+ * 探测成功缓存 30 分钟、失败 2 分钟——TTL 与缓存键都收在 lib/quality-cache，
+ * 与多源择优排序共用同一份，避免「面板一个结论、排序另一个结论」。
+ */
+type CachedProbe = QualityCacheValue;
 
 function isProbeItem(v: unknown): v is QualityProbeItem {
   if (!v || typeof v !== 'object') return false;
@@ -42,7 +42,7 @@ function isProbeItem(v: unknown): v is QualityProbeItem {
 }
 
 function cacheKey(item: QualityProbeItem): string {
-  return `quality:${item.source.url.replace(/\/+$/, '')}|${item.source.detail ?? ''}|${item.id}`;
+  return qualityCacheKey(item.source, item.id);
 }
 
 /** 定长并发池：逐个取任务，worker 内部自行兜住异常 */
@@ -96,7 +96,7 @@ export async function POST(req: Request) {
 
   const resolveItem = async (item: QualityProbeItem): Promise<QualityProbeResult> => {
     const key = cacheKey(item);
-    const cached = getCache<CachedProbe>(key);
+    const cached = readQualityCache(key);
     if (cached) {
       return { sourceKey: item.source.key, vodId: item.id, height: cached.height, error: cached.error };
     }
@@ -111,7 +111,7 @@ export async function POST(req: Request) {
           const value: CachedProbe = { height: result.height, error: result.error };
           // 「测不出」（height 缺失且无 error）同样是有效结论，也要缓存，
           // 否则单码率源每次展开都会被重复探测一遍
-          setCache(key, value, result.error ? FAIL_CACHE_TTL : OK_CACHE_TTL);
+          writeQualityCache(key, value);
           return value;
         } catch {
           // 客户端断开等中断：不缓存、也不作为失败结果下发

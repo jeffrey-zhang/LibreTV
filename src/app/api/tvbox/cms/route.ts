@@ -8,6 +8,12 @@ import {
 import { aggregateListCached } from '@/lib/aggregate-cache';
 import { jsonResponseWithCache, resolveCacheVisibility } from '@/lib/http-cache';
 import { getSources } from '@/lib/source-store';
+import {
+  rankEnabled,
+  rankMaxCandidates,
+  rankProbeBudgetMs,
+  rankSources,
+} from '@/lib/source-rank';
 import { tvboxGuard, tvboxTokenQuery } from '@/lib/tvbox-auth';
 
 export const runtime = 'nodejs';
@@ -116,6 +122,16 @@ export async function GET(req: Request) {
       if (refs.length === 0) continue;
       const { info, plays } = await aggregateDetail(sources, refs);
       if (!info) continue;
+      // 按「清晰度优先、同清晰度速度优先」排序：TVBox 默认播第一条线路，
+      // 排好序等于让电视端直接命中最优源。探测有预算（RANK_PROBE_BUDGET_MS），
+      // 不可用的源仍保留在列表末尾——不能让电视端「看不到这条线路」。
+      const ordered = rankEnabled()
+        ? await rankSources(sources, plays, {
+            vodIds: Object.fromEntries(refs.map((ref) => [ref.sourceKey, ref.vodId])),
+            probeBudget: rankProbeBudgetMs(),
+            maxCandidates: rankMaxCandidates(),
+          })
+        : plays.map((play, index) => ({ ...play, score: -index }));
       list.push({
         vod_id: id,
         vod_name: info.title || '',
@@ -128,9 +144,9 @@ export async function GET(req: Request) {
         vod_actor: info.actor || '',
         vod_director: info.director || '',
         vod_content: info.desc || '',
-        // 每条线路对应一个采集站，与发现页的「切换片源」一致
-        vod_play_from: plays.map((p) => p.sourceName).join('$$$'),
-        vod_play_url: plays
+        // 每条线路对应一个采集站，与发现页的「切换片源」一致；顺序即择优顺序
+        vod_play_from: ordered.map((p) => p.sourceName).join('$$$'),
+        vod_play_url: ordered
           .map((p) =>
             p.episodes
               .map((ep, i) => `第${i + 1}集$${playUrlFor(origin, ep)}`)

@@ -52,6 +52,12 @@ import { shouldProxyVodUrl, toServerProxyUrl } from '@/lib/m3u8';
  */
 const SERVER_MEDIA_PROXY_ENABLED = process.env.NEXT_PUBLIC_SERVER_MEDIA_PROXY !== '0';
 
+/**
+ * 一集内最多自动换几次源：候选之间互相「踢皮球」（A 慢 → B 也慢 → A）时兜底，
+ * 超过上限就交回用户手动选，避免无限跳转。
+ */
+const AUTO_SWITCH_LIMIT = 4;
+
 /** 只包装点播 http(s) m3u8；直播（/live + /api/live/stream）与 mp4 直链保持原样 */
 function mediaUrlForPlayer(raw: string): string {
   if (!SERVER_MEDIA_PROXY_ENABLED || !shouldProxyVodUrl(raw)) return raw;
@@ -126,7 +132,8 @@ function WatchContent() {
     detail: searchParams.get('detail') || undefined,
   });
 
-  // 详情查询：无 id（纯直连链接分享）时跳过
+  // 详情查询：无 id（纯直连链接分享）时跳过。
+  // 单源详情仍然是「起播」的唯一依据：只拉当前源，比等全源排序快得多（用户要秒开）。
   const detailQuery = useQuery({
     queryKey: ['detail', sourceKey, vodId, source?.url],
     queryFn: ({ signal }) => api.detail(vodId, source!, signal),
@@ -134,8 +141,49 @@ function WatchContent() {
     staleTime: 5 * 60_000,
   });
 
-  const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
-  const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
+  /**
+   * 多源择优（后台进行，不阻塞起播）：
+   * 服务端按「清晰度优先、同清晰度速度优先」排出候选，前端拿它做自动 fallback 的候选队列。
+   * 传 title 是因为浏览器观看页只有单站 id，跨源候选必须按片名解出各站各自的 id。
+   * 失败/超时一律静默：单源详情已经能播，择优只是增强。
+   */
+  const rankQuery = useQuery({
+    queryKey: ['detail-rank', vodId, titleParam],
+    queryFn: ({ signal }) =>
+      api.detailRank(vodId, { title: titleParam || undefined, signal }),
+    enabled: Boolean(source && vodId && verified),
+    staleTime: 5 * 60_000,
+    retry: 0,
+  });
+
+  /** 当前源在排序结果里的那一条（拿它的 episodes / 清晰度，避免多打一次详情） */
+  const rankedCurrent = useMemo(
+    () => rankQuery.data?.items.find((item) => item.sourceKey === sourceKey && item.episodes.length > 0),
+    [rankQuery.data, sourceKey]
+  );
+
+  const episodes = useMemo(() => {
+    // 单源详情先到先用（快）；rank 里的同一份数据作为兜底（详情偶发失败时仍能播）
+    const own = detailQuery.data?.episodes ?? [];
+    if (own.length > 0) return own;
+    return rankedCurrent?.episodes ?? [];
+  }, [detailQuery.data, rankedCurrent]);
+  const videoTitle =
+    titleParam || detailQuery.data?.videoInfo?.title || rankQuery.data?.info?.title || '未知视频';
+
+  /**
+   * 自动 fallback 候选：只留可用且有播放地址的源，顺序即择优顺序。
+   * 已尝试过的源记在 ref 里（跨路由参数变化保留），避免 A→B→A 来回打转。
+   */
+  const fallbackCandidates = useMemo(
+    () =>
+      rankQuery.data?.enabled
+        ? rankQuery.data.items.filter((item) => item.available && item.episodes.length > 0)
+        : [],
+    [rankQuery.data]
+  );
+  const autoTriedRef = useRef<Set<string>>(new Set());
+  const autoSwitchCountRef = useRef(0);
 
   // 当前播放地址：优先取剧集列表中的当前集，其次直连 URL 参数
   const currentUrl = useMemo(() => {
@@ -154,6 +202,12 @@ function WatchContent() {
     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
     return indexParam;
   }, [episodes, indexParam]);
+
+  // 换集 = 新的一次观看，重新给每个源机会（不清空会让长剧靠后的集只剩一个候选）
+  useEffect(() => {
+    autoTriedRef.current = new Set();
+    autoSwitchCountRef.current = 0;
+  }, [currentIndex]);
 
   // 跳过片段按剧名记忆：换集不变，换源到同名资源也能命中。
   // 标题缺失（直连链接）时退回 source:vodId，至少保证本源本片可用。
@@ -189,6 +243,52 @@ function WatchContent() {
     const entry = await db.progress.get(progressKeyOf(sourceKey, vodId, currentIndex));
     return entry?.position ?? 0;
   }, [searchParams, sourceKey, vodId, currentIndex]);
+
+  /**
+   * 自动 fallback：播放器判定当前源不可用（或起播超基准）时，先无感切到排序列表里的下一个可用源。
+   *
+   * 用 router.replace 换源而不是本地改 url：进度、历史、刷新后恢复都落在正确的「源 + 影片」键上；
+   * 同时带 position 参数让播放器接着原位置播（PlayerShell 只换 HLS 源，不重建 ArtPlayer）。
+   * 只有已无可用候选时才打开换源面板，并返回 false 让播放器落错误遮罩（避免黑屏无声地卡住）。
+   */
+  const handleRequestSwitchSource = useCallback(
+    (reason: string): boolean => {
+      const position = playerApiRef.current?.getCurrentTime() ?? 0;
+      const tried = autoTriedRef.current;
+      tried.add(sourceKey);
+      const next =
+        autoSwitchCountRef.current < AUTO_SWITCH_LIMIT
+          ? fallbackCandidates.find((item) => !tried.has(item.sourceKey))
+          : undefined;
+      if (!next) {
+        setSwitchOpen(true);
+        return false;
+      }
+      autoSwitchCountRef.current += 1;
+      tried.add(next.sourceKey);
+
+      const targetIndex = Math.min(Math.max(currentIndex, 0), Math.max(0, next.episodes.length - 1));
+      const sp = new URLSearchParams(searchParams.toString());
+      sp.set('source', next.sourceKey);
+      if (next.vodId) sp.set('id', next.vodId);
+      else sp.delete('id');
+      sp.set('index', String(targetIndex));
+      // 先把新集地址写进 url 参数：episodes 尚未刷新时播放器也能立刻拿到新源，不会闪回/卸载
+      sp.set('url', next.episodes[targetIndex] || next.episodes[0]);
+      if (next.sourceUrl) sp.set('sourceUrl', next.sourceUrl);
+      else sp.delete('sourceUrl');
+      if (next.sourceDetail) sp.set('detail', next.sourceDetail);
+      else sp.delete('detail');
+      sp.set('title', videoTitle);
+      // 保留当前位置：换源后从同一秒继续，用户只会看到一次短暂缓冲
+      sp.set('position', String(Math.max(0, Math.floor(position))));
+
+      toast(`源不可用（${reason}），已自动切换到 ${next.sourceName}`, 'info');
+      router.replace(`/watch?${sp.toString()}`, { scroll: false });
+      return true;
+    },
+    [fallbackCandidates, sourceKey, currentIndex, searchParams, router, videoTitle, toast]
+  );
 
   // 写入观看历史（进入页面即记录，进度后续增量更新）
   useEffect(() => {
@@ -391,6 +491,9 @@ function WatchContent() {
                       [qualityKey(sourceKey, vodId)]: { height, from: 'play', timestamp: Date.now() },
                     });
                   }}
+                  onRequestSwitchSource={handleRequestSwitchSource}
+                  // 起播超基准自动换源：RANK_ENABLED=0 时服务端返回 0，功能整体关闭
+                  startupFallbackMs={rankQuery.data?.fallbackMs ?? 0}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">

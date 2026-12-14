@@ -167,8 +167,8 @@ async function readBytesPrefix(res: Response, maxBytes: number): Promise<Uint8Ar
   return out;
 }
 
-/** 只读取响应体前 maxBytes 字符（m3u8 用） */
-async function readTextPrefix(res: Response, maxBytes: number): Promise<string> {
+/** 只读取响应体前 maxBytes 字符（m3u8 用）。导出供择优排序的轻量探测复用同一套读取口径 */
+export async function readTextPrefix(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return res.text();
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -196,8 +196,8 @@ function originOf(url: string): string {
   }
 }
 
-/** 探测阶段的请求头：与播放时的表现尽量一致，避免被防盗链拦下 */
-function probeHeaders(source: SourceConfig): Record<string, string> {
+/** 探测阶段的请求头：与播放时的表现尽量一致，避免被防盗链拦下（择优排序复用） */
+export function probeHeaders(source: SourceConfig): Record<string, string> {
   return {
     'User-Agent': cmsRequestHeaders()['User-Agent'],
     Referer: `${originOf(source.url)}/`,

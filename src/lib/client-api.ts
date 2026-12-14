@@ -1,6 +1,6 @@
 'use client';
 
-import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult } from './types';
+import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult, DetailRankResponse } from './types';
 
 /**
  * 客户端 API 封装。401 时触发全局事件打开登录框，
@@ -144,6 +144,20 @@ export const api = {
   detail: (id: string, source: SourceConfig, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ id, source: JSON.stringify(source) });
     return request<VideoDetail>(`/api/detail?${sp.toString()}`, { signal });
+  },
+
+  /**
+   * 多源择优排序：同一部影片在各采集站的线路按「清晰度优先、同清晰度速度优先」排好。
+   * 传 title 时服务端会按片名跨源搜一次，解出各站各自的 id（浏览器观看页只有单站 id）。
+   */
+  detailRank: (
+    id: string,
+    opts?: { sources?: string[]; title?: string; signal?: AbortSignal }
+  ) => {
+    const sp = new URLSearchParams({ id });
+    if (opts?.sources?.length) sp.set('sources', opts.sources.join(','));
+    if (opts?.title) sp.set('title', opts.title);
+    return request<DetailRankResponse>(`/api/detail/rank?${sp.toString()}`, { signal: opts?.signal });
   },
 
   /**

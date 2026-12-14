@@ -103,8 +103,14 @@ interface PlayerShellProps {
    * 下次搜索同一部剧就能直接显示画质，不必再探测。
    */
   onQuality?: (height: number) => void;
-  /** 恢复策略判源不可用（重试耗尽/格式硬失败）时回调：父级弹出换源面板 */
-  onRequestSwitchSource?: (reason: string) => void;
+  /** 恢复策略判源不可用（重试耗尽/格式硬失败）时回调。
+   *  返回 true 表示父级已自动切到下一个源（无需遮罩），false/void 表示没有可用候选。 */
+  onRequestSwitchSource?: (reason: string) => boolean | void;
+  /**
+   * 起播超基准则自动 fallback 的阈值（毫秒，来自 RANK_FALLBACK_MS）。
+   * 0 / 未传 = 关闭。超时未起播时交给父级切下一个可用源，而不是把用户钉在转圈上。
+   */
+  startupFallbackMs?: number;
   /** 控制条上的上一集 / 下一集：不在播放器里也能切集，省得回到页面按钮 */
   onPrevEpisode?: () => void;
   onNextEpisode?: () => void;
@@ -134,6 +140,7 @@ export function PlayerShell({
   onPause,
   onQuality,
   onRequestSwitchSource,
+  startupFallbackMs,
   onPrevEpisode,
   onNextEpisode,
   hasPrevEpisode,
@@ -155,14 +162,14 @@ export function PlayerShell({
     url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
+    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource, startupFallbackMs,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   });
   propsRef.current = {
     url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
     episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
+    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource, startupFallbackMs,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   };
 
@@ -213,6 +220,29 @@ export function PlayerShell({
     setHint(text);
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
+  };
+
+  // 起播看门狗：超基准还没出声就交给父级自动换源。
+  // 采集站冷启动/限流时，hls.js 的重试链可能拖十几秒；用户等不起，而另一个源往往是秒开。
+  const startupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearStartupTimer = () => {
+    if (startupTimerRef.current) {
+      clearTimeout(startupTimerRef.current);
+      startupTimerRef.current = null;
+    }
+  };
+  const armStartupWatchdog = () => {
+    clearStartupTimer();
+    const ms = propsRef.current.startupFallbackMs ?? 0;
+    if (!(ms > 0)) return;
+    startupTimerRef.current = setTimeout(() => {
+      startupTimerRef.current = null;
+      if (playbackStartedRef.current) return;
+      // 父级返回 false 说明已无可用候选：不弹遮罩，只提示可以手动换源，
+      // 免得「慢」被渲染成「坏」——有些源就是首片慢，之后完全正常
+      const handled = propsRef.current.onRequestSwitchSource?.('起播超时');
+      if (!handled) showHint('起播较慢，可在「切换资源」里换源');
+    }, ms);
   };
 
   // 片段缓存开启时调大 hls.js 自身缓冲，缓冲之外的空窗由预取器补齐
@@ -434,6 +464,7 @@ export function PlayerShell({
       video.src = mediaUrl;
       video.load();
       video.play().catch(() => {});
+      armStartupWatchdog();
       return;
     }
 
@@ -441,6 +472,8 @@ export function PlayerShell({
     hlsRef.current = hls;
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
+    // 起播看门狗按「本次加载」重新计时：换链路（直连↔代理）也算一次新的起播尝试
+    armStartupWatchdog();
 
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       recoveryRef.current?.markHealthy();
@@ -463,6 +496,10 @@ export function PlayerShell({
     // 分片真正进入 MSE buffer 才算媒体恢复：此时视频轨可渲染，错误态可解除
     hls.on(Hls.Events.FRAG_BUFFERED, () => {
       mediaHealthyRef.current = true;
+      // 首个分片已经下载完成 = 起播不再受源站限速拖累，看门狗到此为止。
+      // 不能等 video:playing：浏览器自动播放被拦截时它永远不触发，
+      // 会把「能播但没自动播」误判成「源不可用」而反复切源。
+      clearStartupTimer();
     });
 
     hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -510,12 +547,13 @@ export function PlayerShell({
           break;
         }
         case 'switch-source': {
-          // 覆盖播放开始后的场景：起播失败走 setError 遮罩；
-          // 播放中失败走回调弹换源面板（父级未提供回调时同样 setError）
+          // 起播失败与播放中失败统一走「自动 fallback」：父级有候选就无感切源，
+          // 只有在已无可用源时才显示错误遮罩（父级返回 false）
           const message = `${describeHlsError(data.type, data.details)}：${decision.reason}`;
-          if (playbackStartedRef.current) {
+          clearStartupTimer();
+          const handled = propsRef.current.onRequestSwitchSource?.(decision.reason);
+          if (handled) {
             showHint(message);
-            propsRef.current.onRequestSwitchSource?.(decision.reason);
           } else {
             setError(`视频加载失败，${message}，请尝试其他视频源`);
           }
@@ -550,6 +588,7 @@ export function PlayerShell({
     getVideoPrefetcher().stop();
     setError('');
     setShowPoster(true);
+    clearStartupTimer();
     const art = artRef.current;
     if (!art) return;
     setupHls(art.video, targetUrl, true);
@@ -727,6 +766,8 @@ export function PlayerShell({
     };
     art.on('video:loadedmetadata', reportVideoHeight);
     art.on('video:canplay', reportVideoHeight);
+    // 能播（有首帧可解码）就说明源没问题：看门狗只负责「首片下载超时」，不负责「没自动播」
+    art.on('video:canplay', clearStartupTimer);
     // resize 不在 ArtPlayer 的视频事件转发表里，直接挂原生事件
     art.video?.addEventListener('resize', reportVideoHeight);
 
@@ -740,6 +781,8 @@ export function PlayerShell({
 
     art.on('video:playing', () => {
       playbackStartedRef.current = true;
+      // 真的出声了：看门狗作废，避免「起播慢但成功」被后续超时误切
+      clearStartupTimer();
       setShowPoster(false);
       // 仅在媒体真正恢复（有分片进入 buffer）后清错误遮罩：
       // 否则「视频轨挂了、音频轨先播出来」时会清掉遮罩，留下黑屏假死态
@@ -756,7 +799,10 @@ export function PlayerShell({
         setupHls(art.video, currentMediaUrlRef.current, true);
         return;
       }
-      setError('视频播放失败，请尝试其他视频源');
+      // 自愈重试耗尽：先交给父级无感切到下一个可用源；没有候选才落错误遮罩
+      clearStartupTimer();
+      const handled = propsRef.current.onRequestSwitchSource?.('播放失败');
+      if (!handled) setError('视频播放失败，请尝试其他视频源');
     });
     art.on('video:timeupdate', () => {
       const now = Date.now();
@@ -1013,6 +1059,7 @@ export function PlayerShell({
       volumeBoostRef.current = null;
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      clearStartupTimer();
       el?.removeEventListener('touchstart', onTouchStart);
       el?.removeEventListener('touchend', onTouchEnd);
       el?.removeEventListener('touchcancel', onTouchEnd);
