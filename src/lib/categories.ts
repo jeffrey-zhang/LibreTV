@@ -9,7 +9,7 @@
  * 口径（2026-12 实测 7 个采集站）：
  * - 一级分类 9 个：movie / tv / variety / anime / short / doc / sports / bl / other；
  * - 叶子 84 个 = 83 个采集站 class 分类名 + 1 个目录型叶子（耽美精选，数据来自 public/bl-catalog.json）；
- * - TVBox 分类栏 93 项 = 9 个一级 + 84 个叶子（一级置顶，其后紧跟各自叶子）。
+ * - TVBox 分类栏 92 项 = 9 个一级 + 83 个可见叶子（hidden 的「耽美·精选」不展示）。
  *
  * 匹配规则：**中文名精确匹配**（LEAF_BY_TYPE_NAME）。采集站分类名已穷举实测，
  * 精确匹配零歧义——「古装片」不会命中「古装仙侠」，「短片」不会命中「短剧」，
@@ -308,19 +308,25 @@ export const LEAF_BY_TYPE_NAME: ReadonlyMap<string, CategoryLeaf> = (() => {
 })();
 
 /**
- * TVBox 分类栏（93 项 = 9 个一级 + 84 个叶子）。
+ * TVBox 分类栏（92 项 = 9 个一级 + 83 个可见叶子）。
  *
  * TVBox 的分类栏是扁平列表，没有层级，所以把一级置顶、其后紧跟自己的叶子，
  * 叶子名带「一级·」前缀（如「电影·动作片」），电视端视觉上成组。
  * 一级分类本身必须保留：点它能看到该类全部内容（服务端按页轮转展开其下叶子）。
+ *
+ * `hidden` 的叶子不进分类栏：耽美组唯一的「精选」是目录型内部叶子，
+ * 电视端只该看到「耽美」一个入口，而不是「耽美」+「耽美·精选」。
+ * 取数不受影响——`t=bl` 仍按目录返回内容，`t=bl_pick` 也照样能用。
  */
 export const TVBOX_CLASS_LIST: readonly TvboxClassItem[] = CATEGORY_TREE.flatMap((group) => [
   { id: group.id, name: group.name, groupId: group.id },
-  ...group.children.map((child) => ({
-    id: child.id,
-    name: `${group.name}·${child.name}`,
-    groupId: group.id,
-  })),
+  ...group.children
+    .filter((child) => !child.hidden)
+    .map((child) => ({
+      id: child.id,
+      name: `${group.name}·${child.name}`,
+      groupId: group.id,
+    })),
 ]);
 
 /**

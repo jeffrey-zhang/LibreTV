@@ -70,9 +70,9 @@ describe('parseSourceClasses', () => {
   });
 });
 
-describe('分类清单（9 组 / 84 叶 = 93 项）', () => {
-  it('AGGREGATED_CATEGORIES 与 TVBOX_CATEGORIES 是同一份 93 项', () => {
-    expect(AGGREGATED_CATEGORIES).toHaveLength(93);
+describe('分类清单（9 组 / 84 叶 = 92 项）', () => {
+  it('AGGREGATED_CATEGORIES 与 TVBOX_CATEGORIES 是同一份 92 项', () => {
+    expect(AGGREGATED_CATEGORIES).toHaveLength(92);
     expect(AGGREGATED_CATEGORIES).toBe(TVBOX_CATEGORIES);
   });
 

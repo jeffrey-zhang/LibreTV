@@ -49,7 +49,7 @@ export interface AggregatedPlay {
 }
 
 /**
- * 聚合接口返回给 TVBox 的分类列表（93 项 = 9 个一级 + 84 个叶子）。
+ * 聚合接口返回给 TVBox 的分类列表（92 项 = 9 个一级 + 83 个可见叶子）。
  * 数据来自 categories.ts 的唯一分类定义，这里只做别名导出。
  */
 export const AGGREGATED_CATEGORIES: readonly TvboxClassItem[] = TVBOX_CLASS_LIST;

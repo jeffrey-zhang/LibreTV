@@ -101,7 +101,7 @@
 
 设置了口令时写成 `http://<本机IP>:8080/api/tvbox/cms?t=<口令>`。仓库里的 `public/tvbox.json` 是**模板**，地址为示例值（`192.168.1.100` 与 `your-mac.local`），部署时请改成你自己的局域网 IP / 主机名；也可以直接把 `/api/status` 返回的 `tvboxApi` 字段（已按请求 Host 生成）贴进配置。
 
-**实测**：一条配置聚合 7 个采集站，同名影片合并、可切换线路，分类栏 **93 项**（9 个一级 + 84 个二级，二级名带 `一级·` 前缀；`TVBOX_CLASS_LEAVES=0` 可只返回 9 个一级）。
+**实测**：一条配置聚合 7 个采集站，同名影片合并、可切换线路，分类栏 **92 项**（9 个一级 + 83 个可见二级，二级名带 `一级·` 前缀；`TVBOX_CLASS_LEAVES=0` 可只返回 9 个一级）。
 
 ### 3. 聚合发现页 `/discover.html`（上游没有）
 
@@ -132,7 +132,7 @@
 | --- | --- | --- |
 | 一级分类 | **9** | 电影 `movie`、电视剧 `tv`、综艺 `variety`、动漫 `anime`、短剧 `short`、纪录片 `doc`、体育 `sports`、耽美 `bl`、其他 `other`（`bl` 排在 `other` 之前） |
 | 叶子（二级） | **84** | 83 个采集站真实分类名 + 1 个目录型叶子（耽美「精选」，数据来自 `public/bl-catalog.json`） |
-| TVBox 分类栏 | **93** | 9 个一级置顶 + 其后紧跟各自叶子（`电影·动作片`）；`TVBOX_CLASS_LEAVES=0` 时只返回 9 个 |
+| TVBox 分类栏 | **92** | 9 个一级置顶 + 83 个**可见**二级（`电影·动作片`）。耽美的「精选」是目录型内部叶子（`hidden`），不单独展示——电视端只看到「耽美」一个入口；`TVBOX_CLASS_LEAVES=0` 时只返回 9 个一级 |
 
 分组明细（2026-12 逐项实测 7 个采集站，共 83 个分类名）：电影 21、电视剧 17、综艺 6、动漫 13、短剧 13、纪录片 2、体育 9、耽美 1（目录型）、其他 2。
 
@@ -210,7 +210,7 @@
 | `src/lib/segment-cache.ts` | 服务端分片磁盘缓存（SHA256 命名、mtime-LRU、TTL、原子写、singleflight） |
 | `src/lib/segment-warmer.ts` | 服务端 6 路并发预取器 |
 | `src/lib/aggregate.ts` | TVBox / 发现页共用的聚合逻辑（跨源搜索合并、分类叶子展开与轮转、目录型分类、time 倒序） |
-| `src/lib/categories.ts` | **唯一分类定义**（9 组 / 84 叶 / 93 项 TVBox 分类 / 旧 id 别名） |
+| `src/lib/categories.ts` | **唯一分类定义**（9 组 / 84 叶 / 92 项 TVBox 分类 / 旧 id 别名） |
 | `src/lib/source-store.ts` | 源配置持久化（`data/sources.json` 快照模型、原子写 + `.bak`、mtime 缓存、写操作串行化） |
 | `src/lib/bl-catalog.ts` | 目录型分类加载器（读 `public/bl-catalog.json`，5 分钟缓存，失败降级空目录） |
 | `src/app/api/sources/route.ts` | 源管理接口（GET / POST / DELETE） |

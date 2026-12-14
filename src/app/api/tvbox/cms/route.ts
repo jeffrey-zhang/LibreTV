@@ -19,7 +19,7 @@ export const runtime = 'nodejs';
  * TVBox 里只加一条「LibreTV 聚合」，搜索、列表、播放就都和发现页一致了。
  *
  * 支持的参数与苹果CMS 一致：
- *   ?ac=class               分类列表（93 项 = 9 个一级 + 84 个叶子）
+ *   ?ac=class               分类列表（92 项 = 9 个一级 + 83 个可见叶子）
  *   ?ac=list&pg=1&t=<分类>   分类列表（t 可传一级，服务端展开并按页轮转）
  *   ?wd=关键词              聚合搜索
  *   ?ac=detail&ids=<id>     详情（多条线路并列）

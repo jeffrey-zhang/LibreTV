@@ -21,7 +21,7 @@ import {
  *
  * 分类表是「发现页 + TVBox」共用的唯一数据源，写错一个名字会让某个分类在采集站上
  * 静默匹配不到（页面空白），所以这里把数量口径、分组明细、敏感标记、派生索引
- * 全部锁死。数量口径：9 个一级 + 84 个叶子 = TVBox 分类栏 93 项。
+ * 全部锁死。数量口径：9 个一级 + 84 个叶子（1 个 hidden）= TVBox 分类栏 92 项。
  */
 
 describe('CATEGORY_TREE 数量口径', () => {
@@ -81,8 +81,8 @@ describe('CATEGORY_TREE 数量口径', () => {
 });
 
 describe('TVBOX_CLASS_LIST', () => {
-  it('93 项 = 9 个一级 + 84 个叶子', () => {
-    expect(TVBOX_CLASS_LIST).toHaveLength(93);
+  it('92 项 = 9 个一级 + 83 个可见叶子（hidden 不进分类栏）', () => {
+    expect(TVBOX_CLASS_LIST).toHaveLength(92);
   });
 
   it('一级置顶，其后紧跟自己的叶子，叶子名带「一级·」前缀', () => {
@@ -99,6 +99,17 @@ describe('TVBOX_CLASS_LIST', () => {
     expect(indexOf('bl')).toBeLessThan(indexOf('other'));
     expect(TVBOX_CLASS_LIST[indexOf('bl')].name).toBe('耽美');
     expect(TVBOX_CLASS_LIST[indexOf('other')].name).toBe('其他');
+  });
+
+  it('hidden 的目录型叶子不进分类栏：只有「耽美」，没有「耽美·精选」', () => {
+    const ids = TVBOX_CLASS_LIST.map((c) => c.id);
+    const names = TVBOX_CLASS_LIST.map((c) => c.name);
+    expect(ids).not.toContain('bl_pick');
+    expect(names).not.toContain('耽美·精选');
+    // 9 个一级 + 84 个叶子 - 1 个 hidden = 92
+    expect(TVBOX_CLASS_LIST).toHaveLength(9 + 84 - 1);
+    // 叶子本身仍在树里（取数不受影响）
+    expect(LEAF_BY_ID.get('bl_pick')?.hidden).toBe(true);
   });
 
   it('敏感分类照常出现在分类栏（只标记不过滤）', () => {
