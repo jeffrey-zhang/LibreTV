@@ -170,6 +170,20 @@
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function normTitle(s){ return String(s||'').replace(/[\s·:：\-—_.,，。!！?？()（）\[\]【】]/g,'').toLowerCase(); }
+
+  /**
+   * 页面侧去重键，必须与服务端的合并键完全一致：`归一化标题|年份`。
+   *
+   * 只按标题去重是错的：同名不同年是两部不同的片子（实测「白色蜗牛」2025 与 2026
+   * 分别来自不同源），只按标题去重会把其中一条当成重复丢掉，导致发现页比 TVBox
+   * 少一张卡，「两边内容一致」被破坏。年份缺省统一成空串，避免 undefined 参与拼接。
+   */
+  function dedupeKey(item){
+    var base = normTitle(item.name);
+    if (!base) return String(item.srcKey || '') + '-' + String(item.vodId || '');
+    return base + '|' + String(item.year || '');
+  }
+
   function proxy(url){ return '/api/proxy?url=' + encodeURIComponent(url); }
   function hostOf(url){
     try { return new URL(url).host; } catch (e) { return String(url||''); }
@@ -398,8 +412,9 @@
     setStatus('<span class="spin"></span>加载中…');
     return api('/api/discover/list?' + query.toString()).then(function(data){
       var items = data.items || [];
+      // 跨页去重键与服务端合并键一致（标题|年份），否则同名不同年的片子会被误删
       var fresh = items.filter(function(it){
-        var key = normTitle(it.name) || (it.srcKey + '-' + it.vodId);
+        var key = dedupeKey(it);
         if (state.seen[key]) return false;
         state.seen[key] = 1;
         return true;
