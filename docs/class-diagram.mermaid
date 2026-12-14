@@ -1,0 +1,234 @@
+classDiagram
+    %% ===== 定义层：唯一分类数据源 =====
+    class CategoryLeaf {
+        +string id
+        +string name
+        +string[] names
+        +RegExp pattern
+        +boolean sensitive
+        +string catalog
+        +boolean hidden
+        +string groupId
+    }
+
+    class CategoryGroup {
+        +string id
+        +string name
+        +CategoryLeaf[] children
+    }
+
+    class CategoriesModule {
+        <<module src/lib/categories.ts>>
+        +CategoryGroup[] CATEGORY_TREE
+        +Map~string,CategoryLeaf~ LEAF_BY_ID
+        +Map~string,CategoryGroup~ GROUP_BY_ID
+        +Map~string,CategoryLeaf~ LEAF_BY_TYPE_NAME
+        +TvboxClass[] TVBOX_CLASS_LIST
+        +Record~string,string~ LEGACY_CATEGORY_ALIASES
+        +isGroupId(id) boolean
+        +isLeafId(id) boolean
+        +leavesOf(categoryId) CategoryLeaf[]
+        +resolveLegacyCategoryId(id) string
+    }
+
+    class TvboxClass {
+        +string id
+        +string name
+        +string groupId
+    }
+
+    %% ===== 存储层：源持久化 =====
+    class SourceConfig {
+        +string key
+        +string name
+        +string url
+        +string detail
+        +boolean isAdult
+    }
+
+    class StoredSource {
+        +string key
+        +string name
+        +string url
+        +string detail
+        +boolean isAdult
+        +string addedBy
+        +string addedAt
+    }
+
+    class SourcesView {
+        +StoredSource[] sources
+        +string origin
+        +boolean writable
+        +string updatedAt
+        +number limit
+    }
+
+    class SourceStore {
+        <<module src/lib/source-store.ts>>
+        +getSourcesFilePath() string
+        +getSources() SourcesView
+        +addSource(input) StoredSource
+        +removeSource(key) boolean
+        +replaceSources(list) SourcesView
+        +resetSourceStoreForTest() void
+        -normalizeSourceEntry(raw) StoredSource
+        -writeAtomic(snapshot) void
+    }
+
+    class EnvSources {
+        <<module src/lib/env-sources.ts>>
+        +getEnvSources() SourceConfig[]
+    }
+
+    class ApiGuard {
+        <<module src/lib/api-guard.ts>>
+        +guardRequest(req) NextResponse
+        +guardWrite(req) NextResponse
+    }
+
+    %% ===== 聚合层 =====
+    class SourceClass {
+        +string typeId
+        +string typeName
+    }
+
+    class AggregatedItem {
+        +string title
+        +string pic
+        +string remarks
+        +string year
+        +string area
+        +string typeName
+        +string time
+        +Ref[] refs
+    }
+
+    class AggregatedPlay {
+        +string sourceKey
+        +string sourceName
+        +string[] episodes
+    }
+
+    class ResolveOptions {
+        +number max
+        +number page
+    }
+
+    class ListOptions {
+        +string wd
+        +number page
+        +string categoryId
+        +number h
+        +string year
+        +number timeoutMs
+    }
+
+    class AggregateModule {
+        <<module src/lib/aggregate.ts>>
+        +TvboxClass[] AGGREGATED_CATEGORIES
+        +number MAX_CATEGORY_LEAVES
+        +parseSourceClasses(data) SourceClass[]
+        +resolveCategoryTypeIds(classes, categoryId, opts) string[]
+        +aggregateList(sources, options) ListResult
+        +aggregateDetail(sources, refs, timeoutMs) DetailResult
+        +checkSourceUrlAllowed(url) Verdict
+        +encodeAggregatedId(refs) string
+        +decodeAggregatedId(id) Ref[]
+    }
+
+    class CatalogLoader {
+        <<module src/lib/bl-catalog.ts>>
+        +loadCatalog(file) CatalogRow[]
+        +filterAndPage(rows, opts) CatalogRow[]
+    }
+
+    class CatalogRow {
+        +string vodId
+        +string name
+        +string pic
+        +string remarks
+        +string year
+        +string time
+        +string type
+        +string srcKey
+        +string srcName
+        +string srcUrl
+    }
+
+    %% ===== 传输层 =====
+    class CategoriesRoute {
+        <<GET /api/categories>>
+        +GET(req) NextResponse
+    }
+
+    class SourcesRoute {
+        <<GET/POST/DELETE /api/sources>>
+        +GET(req) NextResponse
+        +POST(req) NextResponse
+        +DELETE(req) NextResponse
+    }
+
+    class DiscoverListRoute {
+        <<GET /api/discover/list>>
+        +GET(req) NextResponse
+    }
+
+    class TvboxCmsRoute {
+        <<GET /api/tvbox/cms>>
+        +GET(req) NextResponse
+    }
+
+    class StatusRoute {
+        <<GET /api/status>>
+        +GET(req) NextResponse
+    }
+
+    class DiscoverPage {
+        <<public/discover.html>>
+        +boot() void
+        +renderFilters() void
+        +openSourceManager() void
+        +addSource() Promise
+        +removeSource(key) Promise
+        +load() Promise
+    }
+
+    %% ===== 关系 =====
+    CategoryGroup "1" --> "1..*" CategoryLeaf : children
+    CategoriesModule --> CategoryGroup : 定义
+    CategoriesModule --> TvboxClass : 派生
+    CategoriesModule --> CategoryLeaf : 索引
+
+    SourceStore --> EnvSources : 种子回落
+    SourceStore --> StoredSource : 产出
+    SourceStore --> SourcesView : 产出
+    EnvSources --> SourceConfig : 产出
+    StoredSource --|> SourceConfig
+
+    AggregateModule --> CategoriesModule : 读取分类树/匹配表
+    AggregateModule --> SourceClass : 解析
+    AggregateModule --> AggregatedItem : 产出
+    AggregateModule --> AggregatedPlay : 产出
+    AggregateModule --> ResolveOptions
+    AggregateModule --> ListOptions
+    AggregateModule --> CatalogLoader : 目录型分类分支
+    AggregateModule --> SourceConfig : 输入
+    CatalogLoader --> CatalogRow : 产出
+
+    CategoriesRoute --> CategoriesModule
+    SourcesRoute --> SourceStore
+    SourcesRoute --> ApiGuard : guardWrite
+    DiscoverListRoute --> AggregateModule
+    DiscoverListRoute --> SourceStore
+    TvboxCmsRoute --> AggregateModule
+    TvboxCmsRoute --> SourceStore
+    StatusRoute --> SourceStore
+
+    DiscoverPage --> CategoriesRoute : fetch 分类树
+    DiscoverPage --> SourcesRoute : fetch/增删源
+    DiscoverPage --> DiscoverListRoute : fetch 列表
+
+    note for CategoriesModule "唯一数据源：改分类只改这里"
+    note for SourceStore "唯一源配置：文件优先，env 为种子"
+    note for AggregateModule "发现页与 TVBox 共用同一条取数链路"
