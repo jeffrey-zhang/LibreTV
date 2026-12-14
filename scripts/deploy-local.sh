@@ -10,21 +10,32 @@
 #   bash scripts/deploy-local.sh              # 部署到 ~/Applications/LibreTV
 #   bash scripts/deploy-local.sh /path/to/app # 自定义目录
 #   bash scripts/deploy-local.sh --no-build   # 跳过构建，直接用现有 .next/standalone
+#   bash scripts/deploy-local.sh /path/to/app --no-build
+#   --no-build 可单独使用，也可放在目录参数之后（参数顺序无关）
+#
 
 set -euo pipefail
 
-APP_DIR="${1:-$HOME/Applications/LibreTV}"
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-LABEL="${LIBRETV_LABEL:-com.libretv.server}"
-PORT="${LIBRETV_PORT:-8080}"
-
+# —— 参数解析：必须**先**把选项与位置参数分开，再取目录 ——
+# 原来的写法是 `APP_DIR="${1:-...}"` 在前、`for arg in "$@"` 在后，
+# 于是 `deploy-local.sh --no-build` 会把 `--no-build` 当成目录 → 「目标目录不存在」。
+# 现在：选项任意顺序；未知的 `-` 开头参数直接报错（否则下次又会被当成目录静默忽略）。
 BUILD=1
+POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     --no-build) BUILD=0 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    # 帮助范围用「第 2 行到第一个空行」，避免以后往头部加说明时行号漂移
+    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
+    -*) echo "未知参数：$arg" >&2; exit 2 ;;
+    *) POSITIONAL+=("$arg") ;;
   esac
 done
+# 空数组下 `${POSITIONAL[0]:-默认值}` 在 `set -u` 里是安全的（不要写成 `${POSITIONAL[0]}`）
+APP_DIR="${POSITIONAL[0]:-$HOME/Applications/LibreTV}"
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LABEL="${LIBRETV_LABEL:-com.libretv.server}"
+PORT="${LIBRETV_PORT:-8080}"
 
 if [ ! -d "$APP_DIR" ]; then
   echo "错误：目标目录不存在：$APP_DIR" >&2
