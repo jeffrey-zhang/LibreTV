@@ -1,0 +1,1900 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LibreTV 架构图 · 分层视图</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f6f9;
+    --bg-elev: #ffffff;
+    --bg-sunken: #eef1f6;
+    --ink: #0f172a;
+    --ink-2: #475569;
+    --ink-3: #8a9aae;
+    --line: #e2e8f0;
+    --line-strong: #cbd5e1;
+    --accent: #2563eb;
+    --accent-soft: #e8f0fe;
+    --hot: #f59e0b;
+    --crit: #dc2626;
+    --major: #ea580c;
+    --minor: #ca8a04;
+    --node-fill: #ffffff;
+    --node-stroke: #cbd5e1;
+    --edge-import: #94a3b8;
+    --edge-http: #38bdf8;
+    --shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 10px 28px rgba(15, 23, 42, .10);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, .08);
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0c1017;
+    --bg-elev: #151c27;
+    --bg-sunken: #10161f;
+    --ink: #e6edf6;
+    --ink-2: #a3b4c8;
+    --ink-3: #6d8098;
+    --line: #232f3f;
+    --line-strong: #33435a;
+    --accent: #5b9dff;
+    --accent-soft: #1b2b45;
+    --hot: #fbbf24;
+    --crit: #f87171;
+    --major: #fb923c;
+    --minor: #facc15;
+    --node-fill: #1a2332;
+    --node-stroke: #33435a;
+    --edge-import: #4d6076;
+    --edge-http: #2fa8cc;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 14px 36px rgba(0, 0, 0, .55);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, .45);
+  }
+
+  /* ---------- 层色板（浅色） ---------- */
+  .lyr-presentation { --lc: #2563eb; --lcf: #eff5ff; --lcb: #c6dbfd; }
+  .lyr-api          { --lc: #0e7490; --lcf: #ecfeff; --lcb: #b3e9f4; }
+  .lyr-domain       { --lc: #6d28d9; --lcf: #f4f1ff; --lcb: #d8d0fb; }
+  .lyr-infra        { --lc: #b45309; --lcf: #fff8ec; --lcb: #fadfb4; }
+  .lyr-client       { --lc: #047857; --lcf: #ecfdf5; --lcb: #aeead4; }
+  .lyr-data         { --lc: #4d7c0f; --lcf: #f5fbe9; --lcb: #d2e8b0; }
+  .lyr-background   { --lc: #475569; --lcf: #f4f6f9; --lcb: #d9e1ea; }
+
+  /* ---------- 层色板（深色） ---------- */
+  :root[data-theme="dark"] .lyr-presentation { --lc: #7aa7ff; --lcf: rgba(37, 99, 235, .13); --lcb: rgba(122, 167, 255, .28); }
+  :root[data-theme="dark"] .lyr-api          { --lc: #4dd0e1; --lcf: rgba(14, 116, 144, .17); --lcb: rgba(77, 208, 225, .26); }
+  :root[data-theme="dark"] .lyr-domain       { --lc: #b39dff; --lcf: rgba(109, 40, 217, .17); --lcb: rgba(179, 157, 255, .26); }
+  :root[data-theme="dark"] .lyr-infra        { --lc: #f5b455; --lcf: rgba(180, 83, 9, .17); --lcb: rgba(245, 180, 85, .26); }
+  :root[data-theme="dark"] .lyr-client       { --lc: #4ade80; --lcf: rgba(4, 120, 87, .17); --lcb: rgba(74, 222, 128, .24); }
+  :root[data-theme="dark"] .lyr-data         { --lc: #a3d94d; --lcf: rgba(77, 124, 15, .19); --lcb: rgba(163, 217, 77, .24); }
+  :root[data-theme="dark"] .lyr-background   { --lc: #9fb0c5; --lcf: rgba(71, 85, 105, .19); --lcb: rgba(159, 176, 197, .24); }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body { overflow: hidden; }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  /* ---------------- 顶栏 ---------------- */
+  .topbar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: flex-start;
+    gap: 20px;
+    padding: 14px 20px 12px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--shadow-sm);
+    z-index: 30;
+    flex-wrap: wrap;
+  }
+
+  .title-block { min-width: 260px; flex: 1 1 320px; }
+
+  .title-block h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: .2px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .title-block h1 .dotmark {
+    width: 9px; height: 9px; border-radius: 3px;
+    background: var(--accent);
+    display: inline-block;
+  }
+
+  .title-block .sub {
+    margin: 5px 0 0;
+    font-size: 12px;
+    color: var(--ink-2);
+    line-height: 1.5;
+  }
+
+  .title-block .sub b { color: var(--ink); font-weight: 600; }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    flex: 0 1 auto;
+  }
+
+  .group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    background: var(--bg-sunken);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+
+  .group-label {
+    font-size: 11px;
+    color: var(--ink-3);
+    padding: 0 4px 0 6px;
+    white-space: nowrap;
+    font-weight: 600;
+    letter-spacing: .3px;
+  }
+
+  button {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--ink-2);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: background .15s, color .15s, border-color .15s, box-shadow .15s;
+    white-space: nowrap;
+    line-height: 1.4;
+  }
+
+  button:hover { background: var(--bg-elev); color: var(--ink); box-shadow: var(--shadow-sm); }
+
+  button.active {
+    background: var(--bg-elev);
+    color: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  button.chip-sev { display: inline-flex; align-items: center; gap: 5px; }
+
+  button.chip-sev .d { width: 8px; height: 8px; border-radius: 50%; }
+  button.chip-sev .n { font-variant-numeric: tabular-nums; opacity: .8; }
+
+  .d.critical { background: var(--crit); }
+  .d.major { background: var(--major); }
+  .d.minor { background: var(--minor); }
+
+  /* ---------------- 舞台 ---------------- */
+  .stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .canvas {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 1px 1px, var(--line) 1px, transparent 0) 0 0 / 22px 22px;
+  }
+
+  svg#svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+    font-family: var(--font);
+    user-select: none;
+  }
+
+  svg#svg.grabbing { cursor: grabbing; }
+
+  /* ---------------- 层带 ---------------- */
+  .band rect {
+    fill: var(--lcf);
+    stroke: var(--lcb);
+    stroke-width: 1;
+  }
+
+  .band-name {
+    fill: var(--lc);
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: .5px;
+  }
+
+  .band-count {
+    fill: var(--lc);
+    opacity: .68;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------------- 节点 ---------------- */
+  .node { cursor: pointer; outline: none; }
+
+  .node:focus-visible .node-bg {
+    stroke: var(--accent);
+    stroke-width: 2.8;
+    stroke-dasharray: 5 3;
+  }
+
+  .node .node-bg {
+    fill: var(--node-fill);
+    stroke: var(--lcb);
+    stroke-width: 1.4;
+    transition: stroke .15s, fill .15s, stroke-width .15s;
+  }
+
+  .node .node-label {
+    fill: var(--ink);
+    font-size: 13px;
+    font-weight: 550;
+    pointer-events: none;
+  }
+
+  .node:hover .node-bg {
+    stroke: var(--lc);
+    stroke-width: 2.2;
+  }
+
+  .node.is-hl .node-bg {
+    stroke: var(--lc);
+    stroke-width: 2;
+  }
+
+  .node.is-sel .node-bg {
+    stroke: var(--accent);
+    stroke-width: 2.8;
+    fill: var(--accent-soft);
+  }
+
+  .node.is-key .node-bg {
+    stroke-width: 2.6;
+  }
+
+  .node.is-dim { opacity: .12; }
+  .node.is-soft { opacity: .42; }
+
+  .node .badge {
+    stroke: var(--node-fill);
+    stroke-width: 1.6;
+  }
+
+  .badge.sev-critical { fill: var(--crit); }
+  .badge.sev-major { fill: var(--major); }
+  .badge.sev-minor { fill: var(--minor); }
+
+  /* ---------------- 边 ---------------- */
+  .edge {
+    fill: none;
+    stroke-width: 1.2;
+    opacity: .25;
+    transition: opacity .15s, stroke-width .15s;
+    pointer-events: none;
+  }
+
+  .edge.import {
+    stroke: var(--edge-import);
+    marker-end: url(#ar-import);
+  }
+
+  .edge.http {
+    stroke: var(--edge-http);
+    stroke-dasharray: 5 4;
+    stroke-width: 1.4;
+    marker-end: url(#ar-http);
+  }
+
+  .edge.is-dim { opacity: .05; }
+  .edge.is-soft { opacity: .12; }
+
+  .edge.is-hot {
+    opacity: 1;
+    stroke-width: 2.2;
+    stroke: var(--hot);
+  }
+
+  .edge.is-hot.import { marker-end: url(#ar-hot); }
+  .edge.is-hot.http { marker-end: url(#ar-hot); }
+
+  /* ---------------- 链路覆盖层 ---------------- */
+  .flowlink {
+    fill: none;
+    stroke: var(--hot);
+    stroke-width: 2.2;
+    stroke-dasharray: 8 5;
+    opacity: .9;
+    pointer-events: none;
+  }
+
+  #flowLayer { pointer-events: none; }
+  /* 徽标可被 elementFromPoint 命中（证明未被节点遮挡），点击仍解析到所属节点 */
+  .flownum { pointer-events: auto; cursor: pointer; }
+
+  .flownum circle {
+    fill: var(--hot);
+    stroke: var(--bg-elev);
+    stroke-width: 2;
+  }
+
+  .flownum text {
+    fill: #1c1300;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+
+  /* ---------------- 缩放控件 ---------------- */
+  .zoomctrl {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px;
+    background: var(--bg-elev);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    z-index: 12;
+  }
+
+  .zoomctrl button {
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 7px;
+  }
+
+  .zoomctrl .zreset { width: auto; padding: 0 8px; font-size: 11px; }
+  .zoomctrl .zscale {
+    font-size: 10px;
+    color: var(--ink-3);
+    text-align: center;
+    padding: 2px 0 1px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------------- 图例 ---------------- */
+  .legend {
+    position: absolute;
+    left: 14px;
+    bottom: 14px;
+    z-index: 12;
+    background: var(--bg-elev);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    padding: 10px 12px;
+    font-size: 11px;
+    color: var(--ink-2);
+    max-width: 300px;
+  }
+
+  .legend .lg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-weight: 650;
+    color: var(--ink);
+    font-size: 11px;
+    letter-spacing: .4px;
+    cursor: pointer;
+  }
+
+  .legend .lg-head .caret { color: var(--ink-3); font-size: 10px; }
+
+  .legend .lg-body { margin-top: 8px; display: grid; gap: 7px; }
+  .legend.collapsed .lg-body { display: none; }
+
+  .lg-row { display: flex; align-items: center; gap: 8px; }
+
+  .lg-line { width: 26px; height: 0; border-top: 2px solid var(--edge-import); flex: 0 0 auto; }
+  .lg-line.dashed { border-top: 2px dashed var(--edge-http); }
+
+  .lg-dots { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .lg-dots span { display: inline-flex; align-items: center; gap: 4px; }
+  .lg-dots i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .lg-layers { display: flex; flex-wrap: wrap; gap: 4px; }
+  .lg-layers .sw {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px 1px 4px;
+    border-radius: 20px;
+    background: var(--lcf);
+    border: 1px solid var(--lcb);
+    color: var(--lc);
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .lg-layers .sw b { width: 6px; height: 6px; border-radius: 2px; background: var(--lc); }
+
+  /* ---------------- 底部提示 ---------------- */
+  .hint {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    font-size: 11px;
+    color: var(--ink-3);
+    background: var(--bg-elev);
+    border: 1px solid var(--line);
+    padding: 5px 12px;
+    border-radius: 20px;
+    box-shadow: var(--shadow-sm);
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 11;
+  }
+
+  /* ---------------- 悬停提示 ---------------- */
+  .tip {
+    position: absolute;
+    z-index: 40;
+    max-width: 300px;
+    padding: 9px 11px;
+    background: var(--bg-elev);
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--ink-2);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity .12s, transform .12s;
+  }
+
+  .tip.show { opacity: 1; transform: translateY(0); }
+  .tip .t-name { font-size: 12.5px; font-weight: 650; color: var(--ink); margin-bottom: 3px; }
+  .tip .t-meta { color: var(--ink-3); font-size: 10.5px; margin-top: 5px; font-variant-numeric: tabular-nums; }
+
+  /* ---------------- 详情面板 ---------------- */
+  .panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 392px;
+    max-width: 92vw;
+    background: var(--bg-elev);
+    border-left: 1px solid var(--line);
+    box-shadow: -12px 0 32px rgba(15, 23, 42, .12);
+    transform: translateX(102%);
+    transition: transform .22s cubic-bezier(.4, 0, .2, 1);
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .panel.open { transform: translateX(0); }
+
+  .panel-head {
+    flex: 0 0 auto;
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--line);
+    position: relative;
+  }
+
+  .panel-head .ph-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .panel-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    line-height: 1.35;
+    flex: 1 1 auto;
+    word-break: break-word;
+  }
+
+  .panel-close {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-3);
+    border-radius: 7px;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 20px;
+    font-size: 10.5px;
+    font-weight: 650;
+    background: var(--lcf);
+    border: 1px solid var(--lcb);
+    color: var(--lc);
+    white-space: nowrap;
+  }
+
+  .panel-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 14px 18px 26px;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink-2);
+  }
+
+  .panel-body::-webkit-scrollbar { width: 9px; }
+  .panel-body::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 9px; }
+  .panel-body::-webkit-scrollbar-track { background: transparent; }
+
+  .sec { margin-bottom: 18px; }
+  .sec:last-child { margin-bottom: 0; }
+
+  .sec-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: .8px;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    margin-bottom: 7px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .sec-title .cnt {
+    background: var(--bg-sunken);
+    border-radius: 20px;
+    padding: 0 6px;
+    font-size: 10px;
+    color: var(--ink-2);
+    letter-spacing: 0;
+  }
+
+  .desc { color: var(--ink); }
+
+  .file-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: var(--bg-sunken);
+    color: var(--ink-2);
+    margin-bottom: 4px;
+    cursor: pointer;
+    transition: background .15s, color .15s, border-color .15s;
+    word-break: break-all;
+  }
+
+  .file-item:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+  .stat-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .stat-box {
+    flex: 1 1 auto;
+    min-width: 78px;
+    background: var(--bg-sunken);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 9px;
+  }
+
+  .stat-box .v { font-size: 15px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .stat-box .k { font-size: 10px; color: var(--ink-3); margin-top: 2px; }
+
+  .issue-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 8px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-elev);
+    margin-bottom: 5px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+
+  .issue-item:hover { border-color: var(--accent); background: var(--accent-soft); }
+
+  .issue-item .ii-top {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink);
+    font-weight: 550;
+    line-height: 1.45;
+  }
+
+  .issue-item .ii-dot {
+    flex: 0 0 auto;
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    position: relative;
+    top: -1px;
+  }
+
+  .issue-item .ii-id {
+    font-family: ui-monospace, monospace;
+    font-size: 10px;
+    color: var(--ink-3);
+    flex: 0 0 auto;
+  }
+
+  .issue-item .ii-file {
+    font-family: ui-monospace, monospace;
+    font-size: 10.5px;
+    color: var(--ink-3);
+    margin-top: 3px;
+    padding-left: 13px;
+    word-break: break-all;
+  }
+
+  .flow-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 8px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-elev);
+    margin-bottom: 5px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+
+  .flow-item:hover { border-color: var(--hot); background: var(--bg-sunken); }
+
+  .flow-item .fi-name { font-size: 12px; font-weight: 650; color: var(--ink); display: flex; align-items: center; gap: 6px; }
+  .flow-item .fi-name .step {
+    font-size: 9.5px;
+    background: var(--hot);
+    color: #1c1300;
+    border-radius: 20px;
+    padding: 0 6px;
+    font-weight: 700;
+  }
+  .flow-item .fi-desc { font-size: 11px; color: var(--ink-3); margin-top: 3px; line-height: 1.5; }
+
+  .empty { color: var(--ink-3); font-size: 11.5px; font-style: normal; }
+
+  /* ---------------- 问题抽屉 ---------------- */
+  .drawer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 360px;
+    max-width: 92vw;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--line);
+    box-shadow: 12px 0 32px rgba(15, 23, 42, .12);
+    transform: translateX(-102%);
+    transition: transform .22s cubic-bezier(.4, 0, .2, 1);
+    z-index: 26;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .drawer.open { transform: translateX(0); }
+
+  .drawer-head {
+    flex: 0 0 auto;
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .drawer-head h2 { margin: 0; font-size: 14px; font-weight: 650; flex: 1 1 auto; }
+
+  .drawer-body { flex: 1 1 auto; overflow-y: auto; padding: 12px 14px 24px; }
+  .drawer-body::-webkit-scrollbar { width: 9px; }
+  .drawer-body::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 9px; }
+
+  .drawer-group { margin-bottom: 14px; }
+  .drawer-group h3 {
+    margin: 0 0 6px;
+    font-size: 10.5px;
+    letter-spacing: .8px;
+    color: var(--ink-3);
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* ---------------- toast ---------------- */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 58px;
+    transform: translate(-50%, 12px);
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 12px;
+    padding: 8px 16px;
+    border-radius: 22px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+    z-index: 90;
+    max-width: 80vw;
+    text-align: center;
+  }
+
+  :root[data-theme="dark"] .toast { background: #e6edf6; color: #0c1017; }
+
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  /* ---------------- 响应式 ---------------- */
+  @media (max-width: 900px) {
+    .topbar { padding: 10px 12px; gap: 10px; }
+    .title-block h1 { font-size: 15px; }
+    .title-block .sub { font-size: 11px; }
+    .toolbar { width: 100%; justify-content: flex-start; }
+    .group { flex-wrap: wrap; }
+
+    .panel {
+      top: auto;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: auto;
+      max-width: none;
+      height: 58vh;
+      border-left: none;
+      border-top: 1px solid var(--line);
+      border-radius: 16px 16px 0 0;
+      transform: translateY(102%);
+      box-shadow: 0 -12px 32px rgba(15, 23, 42, .18);
+    }
+
+    .panel.open { transform: translateY(0); }
+
+    .drawer {
+      width: 100%;
+      max-width: none;
+      top: 0; bottom: 0;
+    }
+
+    .legend { max-width: 210px; font-size: 10.5px; }
+    .hint { display: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="title-block">
+      <h1><span class="dotmark"></span>LibreTV 架构图 · 分层依赖视图</h1>
+      <p class="sub">LibreTV 自托管增强版 · Next.js 15 + TypeScript · <b>197 文件 / 41k 行 / 24 API / 40 模块</b></p>
+    </div>
+    <div class="toolbar">
+      <div class="group" id="flowGroup">
+        <span class="group-label">链路</span>
+      </div>
+      <div class="group" id="sevGroup">
+        <span class="group-label">问题</span>
+      </div>
+      <div class="group">
+        <button id="btnIssues" type="button">问题列表</button>
+        <button id="btnTheme" type="button">主题：跟随系统</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="stage">
+    <div class="canvas" id="canvas">
+      <svg id="svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="svgTitle svgDesc">
+        <title id="svgTitle">LibreTV 架构分层依赖图</title>
+        <desc id="svgDesc">7 层 40 个模块、98 条依赖边、5 条调用链路、28 个已知问题。可用 Tab 键在模块间移动，Enter 打开详情。</desc>
+        <defs>
+          <marker id="ar-import" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"></path>
+          </marker>
+          <marker id="ar-http" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"></path>
+          </marker>
+          <marker id="ar-hot" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#f59e0b"></path>
+          </marker>
+          <marker id="ar-flow" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#f59e0b"></path>
+          </marker>
+        </defs>
+        <g id="viewport">
+          <g id="bandLayer"></g>
+          <g id="edgeLayer"></g>
+          <g id="nodeLayer"></g>
+          <!-- 链路序号必须画在节点之上，否则会被节点背景遮住 -->
+          <g id="flowLayer"></g>
+        </g>
+      </svg>
+
+      <div class="zoomctrl">
+        <button id="zin" type="button" title="放大">＋</button>
+        <button id="zout" type="button" title="缩小">－</button>
+        <button id="zreset" class="zreset" type="button" title="重置视图">重置</button>
+        <div class="zscale" id="zscale">100%</div>
+      </div>
+
+      <div class="legend" id="legend">
+        <div class="lg-head" id="legendHead">
+          <span>图例</span>
+          <span class="caret" id="legendCaret">收起</span>
+        </div>
+        <div class="lg-body">
+          <div class="lg-row"><span class="lg-line"></span><span>实线 · 代码 import 依赖</span></div>
+          <div class="lg-row"><span class="lg-line dashed"></span><span>虚线 · 跨进程 HTTP 调用</span></div>
+          <div class="lg-dots">
+            <span><i class="d critical"></i>严重</span>
+            <span><i class="d major"></i>中等</span>
+            <span><i class="d minor"></i>轻微</span>
+            <span style="color:var(--ink-3)">节点右上角角标</span>
+          </div>
+          <div class="lg-layers" id="legendLayers"></div>
+        </div>
+      </div>
+
+      <div class="hint">滚轮缩放 · 拖拽平移 · 点击节点查看详情</div>
+      <div class="tip" id="tip"></div>
+    </div>
+
+    <aside class="panel" id="panel" aria-hidden="true">
+      <div class="panel-head">
+        <div class="ph-top" id="panelChip"></div>
+        <h2 id="panelTitle">节点详情</h2>
+        <button class="panel-close" id="panelClose" type="button" title="关闭">✕</button>
+      </div>
+      <div class="panel-body" id="panelBody"></div>
+    </aside>
+
+    <aside class="drawer" id="drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <h2>问题列表 <span style="color:var(--ink-3);font-weight:500;font-size:11px" id="drawerCount"></span></h2>
+        <button id="drawerClose" type="button" title="关闭">✕</button>
+      </div>
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script id="arch-data" type="application/json">{"meta":{"project":"LibreTV-fork","version":"2.24.3","generatedAt":"2026-01-22","source":"docs/architecture-review.md","note":"按模块聚合（非逐文件），node.files 为该模块包含的文件，loc 为实际行数合计","counts":{"layers":7,"nodes":40,"edges":98,"flows":5,"issues":28}},"layers":[{"id":"presentation","name":"表现层","color":"blue","order":1,"desc":"页面与 React 组件，只依赖 client-api 与客户端状态，不直接访问服务端模块","nodes":["page-home","page-watch","page-live","comp-player","comp-source","comp-common"]},{"id":"api","name":"接口层","color":"cyan","order":2,"desc":"24 个 App Router API 路由：参数校验 + 守卫 + 调用领域模块 + 响应头","nodes":["api-search","api-detail","api-discover","api-tvbox","api-proxy","api-live","api-quality","api-config","api-recommend"]},{"id":"domain","name":"领域服务层","color":"violet","order":3,"desc":"业务规则所在地，与 HTTP 无关，可被路由与后台任务共用","nodes":["aggregate","aggregate-cache","source-rank","categories","cms-parser","tvbox-parser","quality-probe","source-list"]},{"id":"infra","name":"基础设施层","color":"amber","order":4,"desc":"出网、缓存、代理、鉴权、媒体处理等与业务无关的技术能力","nodes":["fetch-utils","ssrf","segment-cache","segment-warmer","proxy-handlers","m3u8","host-gate","auth-guard"]},{"id":"client","name":"客户端运行时","color":"emerald","order":5,"desc":"浏览器侧状态、IndexedDB 持久化、Cache Storage 缓存、hls.js loader 替换","nodes":["client-api","store","db-persist","video-cache","hls-loader"]},{"id":"data","name":"配置与数据层","color":"green","order":6,"desc":"跨层共享类型契约、源配置持久化、环境变量种子","nodes":["types","source-store"]},{"id":"background","name":"后台任务层","color":"slate","order":7,"desc":"进程启动钩子、定时预热、定期清理","nodes":["instrumentation","warm-discover"]}],"nodes":[{"id":"page-home","label":"首页","layer":"presentation","desc":"搜索框 + 结果流式渲染 + 豆瓣/Bangumi 推荐区","files":["src/app/page.tsx"],"loc":435},{"id":"page-watch","label":"播放页","layer":"presentation","desc":"多源择优、换源、播放器装配、下载管理入口","files":["src/app/watch/page.tsx"],"loc":684},{"id":"page-live","label":"直播页","layer":"presentation","desc":"频道列表、EPG、测活状态","files":["src/app/live/page.tsx"],"loc":476},{"id":"comp-player","label":"播放器组件","layer":"presentation","desc":"artplayer + hls.js 装配、广告过滤、自动换源、续播；直播 HLS/FLV 双栈","files":["src/components/player-shell.tsx","src/components/live-player.tsx"],"loc":1711},{"id":"comp-source","label":"源管理组件","layer":"presentation","desc":"片源增删改、订阅同步、测速、导入导出；换源面板与画质徽章","files":["src/components/source-manager.tsx","src/components/switch-source.tsx"],"loc":2028},{"id":"comp-common","label":"通用 UI","layer":"presentation","desc":"卡片、详情弹窗、推荐区、header、toast、drawer、states、icon 等","files":["src/components/video-card.tsx","src/components/detail-modal.tsx","src/components/douban-section.tsx","src/components/header.tsx","src/components/toast.tsx","src/components/drawer.tsx","src/components/states.tsx","src/components/icon.tsx","src/components/site-footer.tsx","src/components/smart-image.tsx"],"loc":2119},{"id":"api-search","label":"/api/search","layer":"api","desc":"多源聚合搜索，支持 NDJSON 逐源流式推送，每源 10s 总死线","files":["src/app/api/search/route.ts"],"loc":275},{"id":"api-detail","label":"/api/detail + /detail/rank","layer":"api","desc":"单源详情（列表接口优先、详情页 HTML 降级）与多源测速择优","files":["src/app/api/detail/route.ts","src/app/api/detail/rank/route.ts"],"loc":266},{"id":"api-discover","label":"/api/discover/list","layer":"api","desc":"发现页列表，与 TVBox 共用同一份聚合缓存，输出 ETag/Cache-Control","files":["src/app/api/discover/list/route.ts"],"loc":110},{"id":"api-tvbox","label":"/api/tvbox/*","layer":"api","desc":"苹果CMS v10 兼容聚合接口（class/list/detail/搜索）+ 播放中转","files":["src/app/api/tvbox/cms/route.ts","src/app/api/tvbox/play/route.ts"],"loc":302},{"id":"api-proxy","label":"/api/proxy","layer":"api","desc":"通用流式代理入口，查询串与路径段双形态","files":["src/app/api/proxy/route.ts","src/app/api/proxy/[url]/route.ts"],"loc":24},{"id":"api-live","label":"/api/live/*","layer":"api","desc":"订阅解析、EPG、分片级测活（host 闸门）、长连接流代理","files":["src/app/api/live/playlist/route.ts","src/app/api/live/epg/route.ts","src/app/api/live/probe/route.ts","src/app/api/live/stream/route.ts","src/app/api/live/stream/[url]/route.ts"],"loc":732},{"id":"api-quality","label":"/api/quality","layer":"api","desc":"批量画质探测，支持 NDJSON 流式，per-host 闸门 + 进程内去重","files":["src/app/api/quality/route.ts"],"loc":170},{"id":"api-config","label":"配置类路由","layer":"api","desc":"源 CRUD、站点状态、分类树、订阅拉取/发布、连通性测试、登录","files":["src/app/api/sources/route.ts","src/app/api/status/route.ts","src/app/api/categories/route.ts","src/app/api/source-list/route.ts","src/app/api/source/test/route.ts","src/app/api/publish/route.ts","src/app/api/auth/route.ts"],"loc":484},{"id":"api-recommend","label":"推荐类路由","layer":"api","desc":"豆瓣推荐、Bangumi 每日放送、影视热榜的转发与缓存","files":["src/app/api/douban/route.ts","src/app/api/bangumi/calendar/route.ts","src/app/api/hot-list/route.ts"],"loc":76},{"id":"aggregate","label":"aggregate.ts","layer":"domain","desc":"聚合核心：多采集站合并成一个源（列表/搜索/分类/详情），TVBox 与发现页共用","files":["src/lib/aggregate.ts"],"loc":450},{"id":"aggregate-cache","label":"aggregate-cache.ts","layer":"domain","desc":"聚合列表内容缓存：可复现 key + 源指纹失效 + singleflight + TTL clamp","files":["src/lib/aggregate-cache.ts"],"loc":326},{"id":"source-rank","label":"source-rank.ts","layer":"domain","desc":"多源测速择优：清晰度优先 → 同清晰度比 TTFB → 不可用垫底","files":["src/lib/source-rank.ts"],"loc":301},{"id":"categories","label":"categories.ts","layer":"domain","desc":"统一分类体系单一事实源：9 个一级 + 83 个叶子 + 采集站中文名精确匹配","files":["src/lib/categories.ts"],"loc":411},{"id":"cms-parser","label":"cms-parser.ts","layer":"domain","desc":"苹果CMS 响应解析（搜索/详情/详情页 HTML）、标题归一化、成人/相关性过滤","files":["src/lib/cms-parser.ts"],"loc":287},{"id":"tvbox-parser","label":"tvbox-parser.ts","layer":"domain","desc":"TVBox 配置与订阅解析（与 CMS 协议不同），导出配置","files":["src/lib/tvbox-parser.ts","src/lib/tvbox-export.ts"],"loc":588},{"id":"quality-probe","label":"quality-probe.ts","layer":"domain","desc":"画质深度探测：master playlist → 分片 SPS/moov → AES 解密，独立预算","files":["src/lib/quality-probe.ts","src/lib/quality.ts","src/lib/quality-cache.ts","src/lib/codec-parse.ts"],"loc":1167},{"id":"source-list","label":"source-list.ts","layer":"domain","desc":"源列表格式 v2 的读写与校验，订阅/导出/TVBox 共用","files":["src/lib/source-list.ts"],"loc":121},{"id":"fetch-utils","label":"fetch-utils.ts","layer":"infra","desc":"上游请求唯一入口：超时、重试、逐跳安全跳转，外加通用 TTL Map（四类语义混用）","files":["src/lib/fetch-utils.ts"],"loc":224},{"id":"ssrf","label":"ssrf.ts","layer":"infra","desc":"SSRF 防护：CIDR 黑名单 + DNS 预检 + 连接层 safeLookup 防 rebinding + 连接池 + 出网代理","files":["src/lib/ssrf.ts"],"loc":437},{"id":"segment-cache","label":"segment-cache.ts","layer":"infra","desc":"服务端分片磁盘缓存：TTL 与 LRU 分离、原子写、串行淘汰、定期清理","files":["src/lib/segment-cache.ts"],"loc":446},{"id":"segment-warmer","label":"segment-warmer.ts","layer":"infra","desc":"服务端 6 路并发分片预取，播放头驱动窗口，最多 4 个会话","files":["src/lib/segment-warmer.ts"],"loc":264},{"id":"proxy-handlers","label":"proxy-handlers.ts","layer":"infra","desc":"代理实现：缓存命中/边下边攒/流式透传、m3u8 重写、直播长连接","files":["src/lib/proxy-handlers.ts"],"loc":424},{"id":"m3u8","label":"m3u8 处理","layer":"infra","desc":"服务端播放列表改写（分片/key/map 全改写）+ 客户端播放列表解析","files":["src/lib/m3u8.ts","src/lib/m3u8-parse.ts","src/lib/m3u-parser.ts"],"loc":651},{"id":"host-gate","label":"host-gate.ts","layer":"infra","desc":"全局 per-host 并发闸门，FIFO 排队，空闸自动回收","files":["src/lib/host-gate.ts"],"loc":56},{"id":"auth-guard","label":"auth + api-guard","layer":"infra","desc":"HMAC 会话 cookie、常量时间密码比较、路由守卫、TVBox 口令、登录限流","files":["src/lib/auth.ts","src/lib/api-guard.ts","src/lib/tvbox-auth.ts"],"loc":185},{"id":"client-api","label":"client-api.ts","layer":"client","desc":"前端唯一 HTTP 出口：统一错误、401 广播、NDJSON 流解析","files":["src/lib/client-api.ts"],"loc":366},{"id":"store","label":"store.ts","layer":"client","desc":"zustand 全局 store，约 30 个领域（源/订阅/直播/历史/健康度/画质/设置）","files":["src/lib/store.ts"],"loc":1088},{"id":"db-persist","label":"db + persist-storage","layer":"client","desc":"Dexie/IndexedDB 表结构与 zustand persist 节流写入、跨标签页同步","files":["src/lib/db.ts","src/lib/persist-storage.ts"],"loc":453},{"id":"video-cache","label":"浏览器分片缓存","layer":"client","desc":"Cache Storage 分片缓存 + 两轮 LRU 淘汰 + 客户端 6 路预取","files":["src/lib/video-cache.ts","src/lib/video-prefetcher.ts","src/lib/download-saver.ts"],"loc":917},{"id":"hls-loader","label":"hls-loader.ts","layer":"client","desc":"替换 hls.js loader：广告过滤 + 缓存命中 + 离线下载转封装","files":["src/lib/hls-loader.ts","src/lib/m3u8-downloader.ts","src/lib/mp4-transmuxer.ts"],"loc":849},{"id":"types","label":"types.ts","layer":"data","desc":"跨层共享类型契约，全项目 fan-in 第一（56 处引用）","files":["src/lib/types.ts","src/lib/utils.ts"],"loc":400},{"id":"source-store","label":"source-store.ts","layer":"data","desc":"源配置持久化：data/sources.json 唯一权威，env 仅作种子；mtime 缓存 + 写串行 + 原子 rename + .bak","files":["src/lib/source-store.ts","src/lib/env-sources.ts","src/lib/env-live-sources.ts","src/lib/env-subscriptions.ts"],"loc":548},{"id":"instrumentation","label":"instrumentation.ts","layer":"background","desc":"Next 启动钩子：启动预热调度与分片缓存定期清理，按 runtime/phase 短路","files":["src/instrumentation.ts"],"loc":25},{"id":"warm-discover","label":"warm-discover.ts","layer":"background","desc":"分类内容定时预热：每 30 分钟刷新 9 个一级分类 × 2 页，写入长 TTL","files":["src/lib/warm-discover.ts"],"loc":426}],"edges":[{"from":"page-home","to":"client-api","kind":"import"},{"from":"page-home","to":"store","kind":"import"},{"from":"page-home","to":"comp-common","kind":"import"},{"from":"page-watch","to":"client-api","kind":"import"},{"from":"page-watch","to":"store","kind":"import"},{"from":"page-watch","to":"db-persist","kind":"import"},{"from":"page-watch","to":"m3u8","kind":"import"},{"from":"page-watch","to":"comp-player","kind":"import"},{"from":"page-watch","to":"comp-source","kind":"import"},{"from":"page-live","to":"client-api","kind":"import"},{"from":"page-live","to":"store","kind":"import"},{"from":"page-live","to":"comp-player","kind":"import"},{"from":"comp-player","to":"video-cache","kind":"import"},{"from":"comp-player","to":"hls-loader","kind":"import"},{"from":"comp-player","to":"m3u8","kind":"import"},{"from":"comp-source","to":"store","kind":"import"},{"from":"comp-source","to":"client-api","kind":"import"},{"from":"comp-source","to":"source-list","kind":"import"},{"from":"comp-source","to":"tvbox-parser","kind":"import"},{"from":"comp-common","to":"store","kind":"import"},{"from":"comp-common","to":"types","kind":"import"},{"from":"client-api","to":"api-search","kind":"http"},{"from":"client-api","to":"api-detail","kind":"http"},{"from":"client-api","to":"api-discover","kind":"http"},{"from":"client-api","to":"api-live","kind":"http"},{"from":"client-api","to":"api-quality","kind":"http"},{"from":"client-api","to":"api-config","kind":"http"},{"from":"client-api","to":"api-recommend","kind":"http"},{"from":"client-api","to":"types","kind":"import"},{"from":"store","to":"db-persist","kind":"import"},{"from":"store","to":"types","kind":"import"},{"from":"video-cache","to":"db-persist","kind":"import"},{"from":"video-cache","to":"m3u8","kind":"import"},{"from":"hls-loader","to":"video-cache","kind":"import"},{"from":"hls-loader","to":"m3u8","kind":"import"},{"from":"api-search","to":"cms-parser","kind":"import"},{"from":"api-search","to":"fetch-utils","kind":"import"},{"from":"api-search","to":"ssrf","kind":"import"},{"from":"api-search","to":"auth-guard","kind":"import"},{"from":"api-detail","to":"aggregate","kind":"import"},{"from":"api-detail","to":"source-rank","kind":"import"},{"from":"api-detail","to":"cms-parser","kind":"import"},{"from":"api-detail","to":"fetch-utils","kind":"import"},{"from":"api-detail","to":"source-store","kind":"import"},{"from":"api-discover","to":"aggregate-cache","kind":"import"},{"from":"api-discover","to":"source-store","kind":"import"},{"from":"api-tvbox","to":"aggregate","kind":"import"},{"from":"api-tvbox","to":"aggregate-cache","kind":"import"},{"from":"api-tvbox","to":"source-rank","kind":"import"},{"from":"api-tvbox","to":"source-store","kind":"import"},{"from":"api-tvbox","to":"auth-guard","kind":"import"},{"from":"api-proxy","to":"proxy-handlers","kind":"import"},{"from":"api-live","to":"fetch-utils","kind":"import"},{"from":"api-live","to":"ssrf","kind":"import"},{"from":"api-live","to":"proxy-handlers","kind":"import"},{"from":"api-live","to":"host-gate","kind":"import"},{"from":"api-live","to":"m3u8","kind":"import"},{"from":"api-live","to":"auth-guard","kind":"import"},{"from":"api-quality","to":"quality-probe","kind":"import"},{"from":"api-quality","to":"host-gate","kind":"import"},{"from":"api-quality","to":"auth-guard","kind":"import"},{"from":"api-config","to":"source-store","kind":"import"},{"from":"api-config","to":"auth-guard","kind":"import"},{"from":"api-config","to":"categories","kind":"import"},{"from":"api-config","to":"ssrf","kind":"import"},{"from":"api-recommend","to":"fetch-utils","kind":"import"},{"from":"api-recommend","to":"auth-guard","kind":"import"},{"from":"aggregate","to":"categories","kind":"import"},{"from":"aggregate","to":"cms-parser","kind":"import"},{"from":"aggregate","to":"fetch-utils","kind":"import"},{"from":"aggregate","to":"ssrf","kind":"import"},{"from":"aggregate-cache","to":"aggregate","kind":"import"},{"from":"aggregate-cache","to":"categories","kind":"import"},{"from":"source-rank","to":"aggregate","kind":"import"},{"from":"source-rank","to":"quality-probe","kind":"import"},{"from":"source-rank","to":"fetch-utils","kind":"import"},{"from":"quality-probe","to":"cms-parser","kind":"import"},{"from":"quality-probe","to":"fetch-utils","kind":"import"},{"from":"quality-probe","to":"ssrf","kind":"import"},{"from":"tvbox-parser","to":"source-list","kind":"import"},{"from":"cms-parser","to":"types","kind":"import"},{"from":"source-list","to":"types","kind":"import"},{"from":"fetch-utils","to":"ssrf","kind":"import"},{"from":"proxy-handlers","to":"fetch-utils","kind":"import"},{"from":"proxy-handlers","to":"segment-cache","kind":"import"},{"from":"proxy-handlers","to":"segment-warmer","kind":"import"},{"from":"proxy-handlers","to":"m3u8","kind":"import"},{"from":"proxy-handlers","to":"ssrf","kind":"import"},{"from":"proxy-handlers","to":"auth-guard","kind":"import"},{"from":"segment-warmer","to":"fetch-utils","kind":"import"},{"from":"segment-warmer","to":"segment-cache","kind":"import"},{"from":"auth-guard","to":"types","kind":"import"},{"from":"source-store","to":"types","kind":"import"},{"from":"instrumentation","to":"warm-discover","kind":"import"},{"from":"instrumentation","to":"segment-cache","kind":"import"},{"from":"warm-discover","to":"aggregate-cache","kind":"import"},{"from":"warm-discover","to":"categories","kind":"import"},{"from":"warm-discover","to":"source-store","kind":"import"}],"flows":[{"id":"search","name":"搜索链路","desc":"首页输入 → /api/search 多源并发（逐源流式推送）→ 聚合去重排序 → 渲染","steps":["page-home","client-api","api-search","ssrf","fetch-utils","cms-parser"],"highlight":["api-search","cms-parser"]},{"id":"play","name":"播放链路","desc":"点卡片 → 择优排序 → m3u8 经代理重写 → 分片命中服务端缓存或边下边攒 → 预取窗口跟随播放头","steps":["page-watch","client-api","api-detail","aggregate","source-rank","quality-probe","api-proxy","proxy-handlers","segment-cache","segment-warmer"],"highlight":["proxy-handlers","segment-cache","segment-warmer","source-rank"]},{"id":"tvbox","name":"TVBox 链路","desc":"ac=class / ac=list&t / wd / ids → aggregateListCached 与发现页共用同一份缓存 → 播放地址回指本站","steps":["api-tvbox","auth-guard","aggregate-cache","aggregate","categories","source-rank","proxy-handlers"],"highlight":["api-tvbox","aggregate-cache"]},{"id":"discover","name":"发现页链路","desc":"/api/categories + /api/sources 渲染骨架 → /api/discover/list → aggregateListCached（源子集独立分桶）","steps":["api-config","source-store","categories","api-discover","aggregate-cache","aggregate"],"highlight":["api-discover","aggregate-cache"]},{"id":"background","name":"后台任务链路","desc":"instrumentation 启动预热调度与分片缓存清理；预热用 noCache + 长 TTL 写缓存，撑到下一轮","steps":["instrumentation","warm-discover","aggregate-cache","aggregate","segment-cache"],"highlight":["instrumentation","warm-discover"]}],"issues":[{"id":"R1","severity":"critical","title":"分片代理整链 8s 超时导致截断","nodes":["proxy-handlers"],"file":"src/lib/proxy-handlers.ts","line":251},{"id":"R2","severity":"critical","title":"decodeAggregatedId 从最后一个 - 切分","nodes":["aggregate"],"file":"src/lib/aggregate.ts","line":229},{"id":"R3","severity":"critical","title":"分片内存三份副本且无全局预算","nodes":["proxy-handlers","segment-warmer"],"file":"src/lib/proxy-handlers.ts","line":274},{"id":"M1","severity":"major","title":"quality-cache 多入口不共享（模块级 Map）","nodes":["fetch-utils","quality-probe"],"file":"src/lib/quality-cache.ts","line":39},{"id":"M2","severity":"major","title":"aggregateList 两阶段串行且无总死线","nodes":["aggregate"],"file":"src/lib/aggregate.ts","line":353},{"id":"M3","severity":"major","title":"搜索链路无界并发","nodes":["api-search"],"file":"src/app/api/search/route.ts","line":227},{"id":"M4","severity":"major","title":"TVBox 详情多 ids 串行 + 每 id 探测","nodes":["api-tvbox"],"file":"src/app/api/tvbox/cms/route.ts","line":120},{"id":"M5","severity":"major","title":"detail/rank 跨源搜索绕过 aggregate-cache","nodes":["api-detail","aggregate"],"file":"src/app/api/detail/rank/route.ts","line":71},{"id":"M6","severity":"major","title":"fetch-utils 缓存超限整体 clear()","nodes":["fetch-utils"],"file":"src/lib/fetch-utils.ts","line":221},{"id":"M7","severity":"major","title":"分片缓存 key 含临时签名参数","nodes":["segment-cache"],"file":"src/lib/segment-cache.ts","line":54},{"id":"M8","severity":"major","title":"预取器用整文件读取判断缓存存在","nodes":["segment-warmer"],"file":"src/lib/segment-warmer.ts","line":173},{"id":"M9","severity":"major","title":"预热每轮 378 请求且不受 host 闸门约束","nodes":["warm-discover"],"file":"src/lib/warm-discover.ts","line":389},{"id":"M10","severity":"major","title":"m3u8 解析四份实现 + 码率表两份","nodes":["m3u8","quality-probe"],"file":"src/lib/m3u8-parse.ts","line":54},{"id":"M11","severity":"major","title":"store.ts 1088 行上帝 store","nodes":["store"],"file":"src/lib/store.ts","line":1},{"id":"M12","severity":"major","title":"代理模式连接层 SSRF 失效 + DNS 失败 fail-open","nodes":["ssrf"],"file":"src/lib/ssrf.ts","line":102},{"id":"M13","severity":"major","title":"并发池三份重复实现","nodes":["source-rank","warm-discover","api-quality"],"file":"src/lib/source-rank.ts","line":186},{"id":"L1","severity":"minor","title":"segment-cache singleflight Map 仍为模块级","nodes":["segment-cache"],"file":"src/lib/segment-cache.ts","line":341},{"id":"L2","severity":"minor","title":"淘汰收尾重扫覆盖并发增量","nodes":["segment-cache"],"file":"src/lib/segment-cache.ts","line":257},{"id":"L3","severity":"minor","title":"aggregate-cache FIFO 非 LRU；等待者元信息不准","nodes":["aggregate-cache"],"file":"src/lib/aggregate-cache.ts","line":224},{"id":"L4","severity":"minor","title":"缓存对象引用浅共享","nodes":["aggregate-cache"],"file":"src/lib/aggregate-cache.ts","line":288},{"id":"L5","severity":"minor","title":"运行时改预热开关/间隔不生效","nodes":["warm-discover"],"file":"src/lib/warm-discover.ts","line":295},{"id":"L6","severity":"minor","title":"nocache=1 覆盖预热长 TTL","nodes":["api-discover","aggregate-cache"],"file":"src/app/api/discover/list/route.ts","line":50},{"id":"L7","severity":"minor","title":"代理口令非常量时间比较；白名单含第三方域","nodes":["proxy-handlers"],"file":"src/lib/proxy-handlers.ts","line":218},{"id":"L8","severity":"minor","title":"/api/status 无守卫暴露源地址与缓存目录","nodes":["api-config"],"file":"src/app/api/status/route.ts","line":29},{"id":"L9","severity":"minor","title":"source-store 缓存/写链模块级","nodes":["source-store"],"file":"src/lib/source-store.ts","line":99},{"id":"L10","severity":"minor","title":"live-cache 模块级 store","nodes":["api-live"],"file":"src/lib/live-cache.ts","line":21},{"id":"L11","severity":"minor","title":"parseDetail 用异常做控制流","nodes":["cms-parser"],"file":"src/lib/cms-parser.ts","line":87},{"id":"L12","severity":"minor","title":"env-* 五个模块各自读环境变量","nodes":["source-store"],"file":"src/lib/env-sources.ts","line":1}]}</script>
+
+<script>
+(function () {
+  'use strict';
+
+  /* =========================================================
+   * 0. 数据与索引
+   * =======================================================*/
+  var DATA = JSON.parse(document.getElementById('arch-data').textContent);
+
+  var SEV = {
+    critical: { order: 0, label: '严重', cls: 'critical' },
+    major: { order: 1, label: '中等', cls: 'major' },
+    minor: { order: 2, label: '轻微', cls: 'minor' }
+  };
+
+  var layers = DATA.layers.slice().sort(function (a, b) { return a.order - b.order; });
+  var layerById = new Map(layers.map(function (l) { return [l.id, l]; }));
+  var nodeById = new Map(DATA.nodes.map(function (n) { return [n.id, n]; }));
+  var flowById = new Map(DATA.flows.map(function (f) { return [f.id, f]; }));
+  var edges = DATA.edges.map(function (e, i) {
+    return { from: e.from, to: e.to, kind: e.kind, i: i };
+  }).filter(function (e) { return nodeById.has(e.from) && nodeById.has(e.to); });
+
+  // 节点 -> 问题列表（按严重度排序）
+  var issuesByNode = new Map();
+  DATA.nodes.forEach(function (n) { issuesByNode.set(n.id, []); });
+  DATA.issues.forEach(function (is) {
+    (is.nodes || []).forEach(function (id) {
+      if (issuesByNode.has(id)) issuesByNode.get(id).push(is);
+    });
+  });
+  issuesByNode.forEach(function (list) {
+    list.sort(function (a, b) { return SEV[a.severity].order - SEV[b.severity].order; });
+  });
+
+  // 节点 -> 最严重级别
+  var worstByNode = new Map();
+  issuesByNode.forEach(function (list, id) {
+    if (list.length) worstByNode.set(id, list[0].severity);
+  });
+
+  // 节点 -> 参与的链路
+  var flowsByNode = new Map();
+  DATA.nodes.forEach(function (n) { flowsByNode.set(n.id, []); });
+  DATA.flows.forEach(function (f) {
+    (f.steps || []).forEach(function (id) {
+      if (flowsByNode.has(id)) flowsByNode.get(id).push(f);
+    });
+  });
+
+  // 一跳邻居
+  var nbr = new Map();
+  DATA.nodes.forEach(function (n) { nbr.set(n.id, new Set()); });
+  edges.forEach(function (e) {
+    nbr.get(e.from).add(e.to);
+    nbr.get(e.to).add(e.from);
+  });
+
+  // 严重度统计
+  var sevCount = { critical: 0, major: 0, minor: 0 };
+  DATA.issues.forEach(function (is) {
+    if (sevCount[is.severity] != null) sevCount[is.severity] += 1;
+  });
+
+  /* =========================================================
+   * 1. 几何布局
+   * =======================================================*/
+  var NODE_W = 128, NODE_H = 44, GAP_X = 44, LABEL_W = 156;
+  var BAND_H = 88, BAND_GAP = 38, PAD = 16;
+  var STEP_X = NODE_W + GAP_X;
+
+  var maxCount = layers.reduce(function (m, l) { return Math.max(m, l.nodes.length); }, 1);
+  var rowW = maxCount * STEP_X - GAP_X;
+  var CANVAS_W = LABEL_W + rowW + 44;
+  var CANVAS_H = PAD * 2 + layers.length * BAND_H + (layers.length - 1) * BAND_GAP;
+
+  var pos = {};
+  var bandTop = {};
+
+  layers.forEach(function (l, i) {
+    var top = PAD + i * (BAND_H + BAND_GAP);
+    bandTop[l.id] = top;
+    var rowWidth = l.nodes.length * STEP_X - GAP_X;
+    var x0 = LABEL_W + (rowW - rowWidth) / 2;
+    l.nodes.forEach(function (id, j) {
+      if (!nodeById.has(id)) return;
+      var x = x0 + j * STEP_X;
+      var y = top + (BAND_H - NODE_H) / 2;
+      pos[id] = {
+        x: x, y: y,
+        cx: x + NODE_W / 2,
+        cy: y + NODE_H / 2,
+        layer: l.id
+      };
+    });
+  });
+
+  /* =========================================================
+   * 2. 工具函数
+   * =======================================================*/
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  var measureCanvas = document.createElement('canvas');
+  var mctx = measureCanvas.getContext('2d');
+  var FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+  /** 测量文本渲染宽度。 */
+  function textWidth(str, fontSize, weight) {
+    mctx.font = (weight || 500) + ' ' + fontSize + 'px ' + FONT_STACK;
+    return mctx.measureText(String(str)).width;
+  }
+
+  /** 为节点标签挑选字号：优先完整显示，实在放不下才截断。 */
+  function pickLabel(label) {
+    var full = textWidth(label, 13, 550);
+    if (full <= NODE_W - 18) return { text: label, size: 13 };
+    if (textWidth(label, 11.5, 550) <= NODE_W - 14) return { text: label, size: 11.5 };
+    if (textWidth(label, 10.5, 550) <= NODE_W - 14) return { text: label, size: 10.5 };
+    return { text: fitText(label, NODE_W - 14, 11.5, 550), size: 11.5 };
+  }
+
+  /** 按可用宽度截断文本，超出部分用省略号替代。 */
+  function fitText(text, maxW, fontSize, weight) {
+    var str = String(text);
+    mctx.font = (weight || 500) + ' ' + fontSize + 'px ' + FONT_STACK;
+    if (mctx.measureText(str).width <= maxW) return str;
+    var lo = 0, hi = str.length;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (mctx.measureText(str.slice(0, mid) + '…').width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return str.slice(0, lo) + '…';
+  }
+
+  /** 计算一条边的贝塞尔路径。 */
+  function edgePath(a, b, seed) {
+    if (a.layer === b.layer) {
+      // 同层：向上拱起，避免穿过节点
+      var lift = 26 + ((seed * 13) % 3) * 8;
+      var yTopA = a.cy - NODE_H / 2 - 4;
+      var yTopB = b.cy - NODE_H / 2 - 4;
+      return 'M' + a.cx + ',' + yTopA +
+        ' C' + a.cx + ',' + (yTopA - lift) +
+        ' ' + b.cx + ',' + (yTopB - lift) +
+        ' ' + b.cx + ',' + yTopB;
+    }
+    var dir = b.cy > a.cy ? 1 : -1;
+    var y1 = a.cy + dir * (NODE_H / 2 - 2);
+    var y2 = b.cy - dir * (NODE_H / 2 - 2);
+    var dy = y2 - y1;
+    // 侧向抖动，把平行的边错开
+    var j = (((seed * 37) % 13) - 6) * 4.5;
+    return 'M' + a.cx + ',' + y1 +
+      ' C' + (a.cx + j) + ',' + (y1 + dy * 0.45) +
+      ' ' + (b.cx + j) + ',' + (y2 - dy * 0.45) +
+      ' ' + b.cx + ',' + y2;
+  }
+
+  function el(id) { return document.getElementById(id); }
+
+  /* =========================================================
+   * 3. 渲染 SVG
+   * =======================================================*/
+  var svg = el('svg');
+  var viewport = el('viewport');
+  var bandLayer = el('bandLayer');
+  var edgeLayer = el('edgeLayer');
+  var flowLayer = el('flowLayer');
+  var nodeLayer = el('nodeLayer');
+  var canvas = el('canvas');
+  var tipEl = el('tip');
+
+  // --- 层带 ---
+  (function renderBands() {
+    var html = '';
+    layers.forEach(function (l) {
+      var top = bandTop[l.id];
+      html += '<g class="band lyr-' + l.id + '">' +
+        '<rect x="12" y="' + top + '" width="' + (CANVAS_W - 24) + '" height="' + BAND_H + '" rx="16"></rect>' +
+        '<text class="band-name" x="' + (LABEL_W - 28) + '" y="' + (top + BAND_H / 2 - 5) + '" text-anchor="end">' + esc(l.name) + '</text>' +
+        '<text class="band-count" x="' + (LABEL_W - 28) + '" y="' + (top + BAND_H / 2 + 14) + '" text-anchor="end">' + l.nodes.length + ' 个模块</text>' +
+        '<title>' + esc(l.name) + ' · ' + esc(l.desc) + '</title>' +
+        '</g>';
+    });
+    bandLayer.innerHTML = html;
+  })();
+
+  // --- 边 ---
+  (function renderEdges() {
+    var html = '';
+    edges.forEach(function (e) {
+      var a = pos[e.from], b = pos[e.to];
+      if (!a || !b) return;
+      html += '<path class="edge ' + e.kind + '" data-i="' + e.i + '" ' +
+        'data-from="' + esc(e.from) + '" data-to="' + esc(e.to) + '" ' +
+        'd="' + edgePath(a, b, e.i) + '"></path>';
+    });
+    edgeLayer.innerHTML = html;
+  })();
+
+  // --- 节点 ---
+  (function renderNodes() {
+    var html = '';
+    DATA.nodes.forEach(function (n) {
+      var p = pos[n.id];
+      if (!p) return;
+      var worst = worstByNode.get(n.id);
+      var lb = pickLabel(n.label);
+      var lay = layerById.get(n.layer);
+      var issCount = (issuesByNode.get(n.id) || []).length;
+      var aria = n.label + '，' + (lay ? lay.name : n.layer) + '，' + n.desc +
+        '，' + (n.loc || 0) + ' 行' + (issCount ? '，' + issCount + ' 个已知问题' : '');
+      html += '<g class="node lyr-' + n.layer + '" data-id="' + esc(n.id) + '" ' +
+        'role="button" tabindex="0" aria-label="' + esc(aria) + '" ' +
+        'transform="translate(' + p.x + ',' + p.y + ')">' +
+        '<rect class="node-bg" width="' + NODE_W + '" height="' + NODE_H + '" rx="10"></rect>' +
+        '<text class="node-label" style="font-size:' + lb.size + 'px" x="' + (NODE_W / 2) + '" y="' + (NODE_H / 2 + 1) + '" text-anchor="middle" dominant-baseline="central">' + esc(lb.text) + '</text>' +
+        (worst ? '<circle class="badge sev-' + worst + '" cx="' + (NODE_W - 7) + '" cy="7" r="5.5"></circle>' : '') +
+        '</g>';
+    });
+    nodeLayer.innerHTML = html;
+  })();
+
+  // --- 元素引用 ---
+  var nodeEls = new Map();
+  Array.prototype.forEach.call(nodeLayer.querySelectorAll('.node'), function (n) {
+    nodeEls.set(n.getAttribute('data-id'), n);
+  });
+  var edgeEls = new Map();
+  Array.prototype.forEach.call(edgeLayer.querySelectorAll('.edge'), function (n) {
+    edgeEls.set(Number(n.getAttribute('data-i')), n);
+  });
+
+  /* =========================================================
+   * 4. 状态与视图变换
+   * =======================================================*/
+  var state = {
+    k: 1, tx: 0, ty: 0,
+    selected: null,
+    flow: null,
+    severity: null,
+    autoFit: true
+  };
+
+  var MIN_K = 0.3, MAX_K = 3, MIN_FIT = 0.14;
+
+  function applyTransform() {
+    viewport.setAttribute('transform',
+      'translate(' + state.tx.toFixed(2) + ' ' + state.ty.toFixed(2) + ') scale(' + state.k.toFixed(4) + ')');
+    el('zscale').textContent = Math.round(state.k * 100) + '%';
+  }
+
+  function fitView() {
+    var rect = canvas.getBoundingClientRect();
+    var cw = rect.width || 1200;
+    var ch = rect.height || 800;
+    var pad = 24;
+    var k = Math.min((cw - pad * 2) / CANVAS_W, (ch - pad * 2) / CANVAS_H);
+    k = Math.max(MIN_FIT, Math.min(MAX_K, k));
+    state.k = k;
+    state.tx = (cw - CANVAS_W * k) / 2;
+    state.ty = (ch - CANVAS_H * k) / 2;
+    state.autoFit = true;
+    applyTransform();
+  }
+
+  function zoomAt(factor, mx, my) {
+    var k2 = Math.max(MIN_K, Math.min(MAX_K, state.k * factor));
+    if (k2 === state.k) return;
+    state.tx = mx - (mx - state.tx) * (k2 / state.k);
+    state.ty = my - (my - state.ty) * (k2 / state.k);
+    state.k = k2;
+    state.autoFit = false;
+    applyTransform();
+  }
+
+  function zoomCenter(factor) {
+    var rect = canvas.getBoundingClientRect();
+    zoomAt(factor, rect.width / 2, rect.height / 2);
+  }
+
+  function focusNode(id) {
+    var p = pos[id];
+    if (!p) return;
+    var rect = canvas.getBoundingClientRect();
+    var k = Math.max(state.k, 1.05);
+    state.k = k;
+    state.tx = rect.width / 2 - p.cx * k;
+    state.ty = rect.height / 2 - p.cy * k;
+    state.autoFit = false;
+    applyTransform();
+  }
+
+  /* =========================================================
+   * 5. 样式应用（高亮 / 降透明）
+   * =======================================================*/
+  function pairEdges(a, b, out) {
+    edges.forEach(function (e) {
+      if ((e.from === a && e.to === b) || (e.from === b && e.to === a)) out.add(e.i);
+    });
+  }
+
+  function refresh() {
+    var hl = new Set();
+    var dim = new Set();
+    var soft = new Set();
+    var ehot = new Set();
+    var mode = 'none';
+    var flow = state.flow ? flowById.get(state.flow) : null;
+
+    if (flow) {
+      mode = 'flow';
+      (flow.steps || []).forEach(function (id) { hl.add(id); });
+      for (var i = 0; i < flow.steps.length - 1; i++) {
+        pairEdges(flow.steps[i], flow.steps[i + 1], ehot);
+      }
+      DATA.nodes.forEach(function (n) {
+        if (!hl.has(n.id)) dim.add(n.id);
+      });
+    } else if (state.severity) {
+      mode = 'sev';
+      var sevIds = new Set();
+      DATA.issues.forEach(function (is) {
+        if (is.severity === state.severity) {
+          (is.nodes || []).forEach(function (id) { sevIds.add(id); });
+        }
+      });
+      sevIds.forEach(function (id) { hl.add(id); });
+      DATA.nodes.forEach(function (n) {
+        if (!sevIds.has(n.id)) dim.add(n.id);
+      });
+    } else if (state.selected) {
+      mode = 'sel';
+      hl.add(state.selected);
+      var ns = nbr.get(state.selected);
+      if (ns) ns.forEach(function (id) { hl.add(id); });
+      edges.forEach(function (e) {
+        if (e.from === state.selected || e.to === state.selected) ehot.add(e.i);
+      });
+      DATA.nodes.forEach(function (n) {
+        if (!hl.has(n.id)) soft.add(n.id);
+      });
+    }
+
+    // 选中节点永远不被淡化
+    if (state.selected) { dim.delete(state.selected); soft.delete(state.selected); }
+
+    var keySet = flow ? new Set(flow.highlight || []) : null;
+
+    DATA.nodes.forEach(function (n) {
+      var nodeEl = nodeEls.get(n.id);
+      if (!nodeEl) return;
+      var cls = 'node lyr-' + n.layer;
+      if (state.selected === n.id) cls += ' is-sel';
+      else if (hl.has(n.id)) cls += ' is-hl';
+      if (keySet && keySet.has(n.id)) cls += ' is-key';
+      if (dim.has(n.id)) cls += ' is-dim';
+      if (soft.has(n.id)) cls += ' is-soft';
+      nodeEl.setAttribute('class', cls);
+    });
+
+    edges.forEach(function (e) {
+      var eEl = edgeEls.get(e.i);
+      if (!eEl) return;
+      var cls = 'edge ' + e.kind;
+      if (ehot.has(e.i)) cls += ' is-hot';
+      else if (mode === 'flow' || mode === 'sev') cls += ' is-dim';
+      else if (mode === 'sel') cls += ' is-soft';
+      eEl.setAttribute('class', cls);
+    });
+
+    // 链路覆盖层
+    flowLayer.innerHTML = '';
+    if (flow) drawFlowOverlay(flow);
+  }
+
+  function drawFlowOverlay(flow) {
+    var html = '';
+    var steps = flow.steps || [];
+    for (var i = 0; i < steps.length - 1; i++) {
+      var a = pos[steps[i]], b = pos[steps[i + 1]];
+      if (!a || !b) continue;
+      html += '<path class="flowlink" d="' + edgePath(a, b, i + 5) + '" marker-end="url(#ar-flow)"></path>';
+    }
+    steps.forEach(function (id, idx) {
+      var p = pos[id];
+      if (!p) return;
+      html += '<g class="flownum" data-node="' + esc(id) + '">' +
+        '<circle cx="' + (p.x - 3) + '" cy="' + (p.y - 3) + '" r="11"></circle>' +
+        '<text x="' + (p.x - 3) + '" y="' + (p.y - 2) + '" text-anchor="middle" dominant-baseline="central">' + (idx + 1) + '</text>' +
+        '</g>';
+    });
+    flowLayer.innerHTML = html;
+  }
+
+  /* =========================================================
+   * 6. 详情面板
+   * =======================================================*/
+  var panel = el('panel');
+  var panelBody = el('panelBody');
+  var panelTitle = el('panelTitle');
+  var panelChip = el('panelChip');
+
+  function renderPanel(id) {
+    var n = nodeById.get(id);
+    if (!n) return;
+    var layer = layerById.get(n.layer);
+    var issues = issuesByNode.get(id) || [];
+    var fl = flowsByNode.get(id) || [];
+
+    panelChip.innerHTML = '<span class="chip lyr-' + n.layer + '">' +
+      '<b style="width:6px;height:6px;border-radius:2px;background:var(--lc);display:inline-block"></b>' +
+      esc(layer ? layer.name : n.layer) + '</span>' +
+      (issues.length ? '<span class="chip" style="--lc:var(--ink-2);--lcf:var(--bg-sunken);--lcb:var(--line)">' +
+        issues.length + ' 个问题</span>' : '');
+    panelTitle.textContent = n.label;
+
+    var html = '';
+
+    // 职责
+    html += '<div class="sec">' +
+      '<div class="sec-title">职责</div>' +
+      '<div class="desc">' + esc(n.desc) + '</div>' +
+      '</div>';
+
+    // 规模
+    var deps = edges.filter(function (e) { return e.from === id; }).length;
+    var users = edges.filter(function (e) { return e.to === id; }).length;
+    html += '<div class="sec">' +
+      '<div class="stat-row">' +
+      '<div class="stat-box"><div class="v">' + (n.loc || 0).toLocaleString('en-US') + '</div><div class="k">代码行数</div></div>' +
+      '<div class="stat-box"><div class="v">' + (n.files || []).length + '</div><div class="k">文件数</div></div>' +
+      '<div class="stat-box"><div class="v">' + deps + '</div><div class="k">出依赖</div></div>' +
+      '<div class="stat-box"><div class="v">' + users + '</div><div class="k">被依赖</div></div>' +
+      '</div></div>';
+
+    // 文件
+    html += '<div class="sec">' +
+      '<div class="sec-title">涉及文件 <span class="cnt">' + (n.files || []).length + '</span></div>' +
+      ((n.files || []).length
+        ? (n.files || []).map(function (f) {
+            return '<button class="file-item" type="button" data-copy="' + esc(f) + '" title="点击复制路径">' + esc(f) + '</button>';
+          }).join('')
+        : '<div class="empty">无</div>') +
+      '</div>';
+
+    // 问题
+    html += '<div class="sec">' +
+      '<div class="sec-title">关联问题 <span class="cnt">' + issues.length + '</span></div>' +
+      (issues.length
+        ? issues.map(function (is) {
+            return '<button class="issue-item" type="button" data-issue-node="' + esc(id) + '">' +
+              '<div class="ii-top">' +
+              '<i class="ii-dot d ' + SEV[is.severity].cls + '"></i>' +
+              '<span class="ii-id">' + esc(is.id) + '</span>' +
+              '<span>' + esc(is.title) + '</span>' +
+              '</div>' +
+              '<div class="ii-file">' + esc(is.file) + ':' + is.line + '</div>' +
+              '</button>';
+          }).join('')
+        : '<div class="empty">该模块没有已知问题。</div>') +
+      '</div>';
+
+    // 链路
+    html += '<div class="sec">' +
+      '<div class="sec-title">参与链路 <span class="cnt">' + fl.length + '</span></div>' +
+      (fl.length
+        ? fl.map(function (f) {
+            var idx = f.steps.indexOf(id) + 1;
+            return '<button class="flow-item" type="button" data-goto-flow="' + esc(f.id) + '">' +
+              '<div class="fi-name"><span class="step">#' + idx + '</span>' + esc(f.name) + '</div>' +
+              '<div class="fi-desc">' + esc(f.desc) + '</div>' +
+              '</button>';
+          }).join('')
+        : '<div class="empty">不参与任何已定义链路。</div>') +
+      '</div>';
+
+    panelBody.innerHTML = html;
+    panelBody.scrollTop = 0;
+  }
+
+  /** 保证节点不被详情面板遮住。 */
+  function ensureVisible(id) {
+    var p = pos[id];
+    if (!p) return;
+    var rect = canvas.getBoundingClientRect();
+    var wide = window.innerWidth > 900;
+    var rightLimit = wide ? rect.width - 404 : rect.width;
+    var bottomLimit = wide ? rect.height : rect.height * 0.36;
+    var sx = p.cx * state.k + state.tx;
+    var sy = p.cy * state.k + state.ty;
+    var dx = 0, dy = 0;
+    if (sx > rightLimit - 56) dx = rightLimit - 56 - sx;
+    if (sx < 56) dx = 56 - sx;
+    if (sy > bottomLimit - 40) dy = bottomLimit - 40 - sy;
+    if (sy < 40) dy = 40 - sy;
+    if (dx !== 0 || dy !== 0) {
+      state.tx += dx;
+      state.ty += dy;
+      state.autoFit = false;
+      applyTransform();
+    }
+  }
+
+  function openPanel(id) {
+    state.selected = id;
+    renderPanel(id);
+    panel.classList.add('open');
+    panel.setAttribute('aria-hidden', 'false');
+    refresh();
+    ensureVisible(id);
+  }
+
+  function closePanel() {
+    state.selected = null;
+    panel.classList.remove('open');
+    panel.setAttribute('aria-hidden', 'true');
+    refresh();
+  }
+
+  /* =========================================================
+   * 7. 交互：缩放 / 平移 / 点击
+   * =======================================================*/
+  svg.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    var rect = canvas.getBoundingClientRect();
+    var mx = e.clientX - rect.left;
+    var my = e.clientY - rect.top;
+    var factor = Math.exp(-e.deltaY * 0.0016);
+    zoomAt(factor, mx, my);
+    hideTip();
+  }, { passive: false });
+
+  // 拖拽状态机：
+  // 关键点——不能在 pointerdown 里立刻 setPointerCapture，否则后续 mouseup/click
+  // 会被重定向到 <svg> 根元素，节点点击永远拿不到 target。
+  // 只有确认位移超过阈值（真的是拖拽）时才捕获指针。
+  var DRAG_THRESHOLD = 4;
+  var drag = {
+    on: false, captured: false, moved: false, suppressClick: false,
+    pid: null, sx: 0, sy: 0, stx: 0, sty: 0
+  };
+
+  svg.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    drag.on = true;
+    drag.moved = false;
+    drag.captured = false;
+    drag.suppressClick = false;
+    drag.pid = e.pointerId;
+    drag.sx = e.clientX;
+    drag.sy = e.clientY;
+    drag.stx = state.tx;
+    drag.sty = state.ty;
+    hideTip();
+  });
+
+  svg.addEventListener('pointermove', function (e) {
+    if (!drag.on) return;
+    var dx = e.clientX - drag.sx;
+    var dy = e.clientY - drag.sy;
+    if (!drag.moved) {
+      if (Math.abs(dx) <= DRAG_THRESHOLD && Math.abs(dy) <= DRAG_THRESHOLD) return;
+      // 确认是拖拽，此时才捕获指针
+      drag.moved = true;
+      svg.classList.add('grabbing');
+      try {
+        svg.setPointerCapture(drag.pid);
+        drag.captured = true;
+      } catch (err) { /* ignore */ }
+    }
+    state.tx = drag.stx + dx;
+    state.ty = drag.sty + dy;
+    state.autoFit = false;
+    applyTransform();
+  });
+
+  function endDrag(e) {
+    if (!drag.on) return;
+    drag.on = false;
+    svg.classList.remove('grabbing');
+    if (drag.captured) {
+      try { svg.releasePointerCapture(drag.pid); } catch (err) { /* ignore */ }
+      drag.captured = false;
+    }
+    // 拖拽结束后吞掉随之而来的 click
+    drag.suppressClick = drag.moved;
+  }
+  svg.addEventListener('pointerup', endDrag);
+  svg.addEventListener('pointercancel', endDrag);
+
+  /** 从事件中解析被点中的节点（含 target 被改写时的兜底）。 */
+  function nodeFromEvent(e) {
+    var t = e.target;
+    var nodeEl = (t && t.closest) ? t.closest('.node') : null;
+    if (nodeEl) return nodeEl;
+    // 点中链路序号徽标时，解析到它所属的节点
+    var badge = (t && t.closest) ? t.closest('.flownum') : null;
+    if (badge) {
+      var bid = badge.getAttribute('data-node');
+      if (bid && nodeEls.has(bid)) return nodeEls.get(bid);
+    }
+    // 兜底：若 target 被指针捕获/事件重定向改写，用坐标反查
+    if (typeof e.clientX === 'number' && document.elementFromPoint) {
+      var hit = document.elementFromPoint(e.clientX, e.clientY);
+      if (hit && hit.closest) return hit.closest('.node');
+    }
+    return null;
+  }
+
+  svg.addEventListener('click', function (e) {
+    // 仅由 pointerup 置位的 suppressClick 才吞点击；drag.moved 不再参与判断，
+    // 否则拖拽后的第一次真实点击会被误吞。
+    if (drag.suppressClick) { drag.suppressClick = false; return; }
+    var nodeEl = nodeFromEvent(e);
+    if (nodeEl) {
+      var id = nodeEl.getAttribute('data-id');
+      if (state.selected === id) closePanel();
+      else openPanel(id);
+      return;
+    }
+    // 空白处：取消选中
+    if (state.selected) closePanel();
+  });
+
+  // 键盘可达：Enter / Space 打开节点详情
+  nodeLayer.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+    var t = e.target;
+    var nodeEl = (t && t.closest) ? t.closest('.node') : null;
+    if (!nodeEl) return;
+    e.preventDefault();
+    var id = nodeEl.getAttribute('data-id');
+    if (state.selected === id) closePanel();
+    else openPanel(id);
+  });
+
+  // 节点悬停提示
+  nodeLayer.addEventListener('mouseover', function (e) {
+    var nodeEl = e.target.closest ? e.target.closest('.node') : null;
+    if (!nodeEl) return;
+    var id = nodeEl.getAttribute('data-id');
+    var n = nodeById.get(id);
+    if (!n) return;
+    var layer = layerById.get(n.layer);
+    var issues = issuesByNode.get(id) || [];
+    var fl = flowsByNode.get(id) || [];
+    tipEl.innerHTML =
+      '<div class="t-name">' + esc(n.label) + '</div>' +
+      '<div>' + esc(n.desc) + '</div>' +
+      '<div class="t-meta">' +
+      esc(layer ? layer.name : n.layer) + ' · ' + (n.loc || 0) + ' 行 · ' +
+      (n.files || []).length + ' 文件' +
+      (issues.length ? ' · ' + issues.length + ' 问题' : '') +
+      (fl.length ? ' · ' + fl.length + ' 链路' : '') +
+      '</div>';
+    tipEl.classList.add('show');
+  });
+
+  nodeLayer.addEventListener('mousemove', function (e) {
+    var rect = canvas.getBoundingClientRect();
+    var x = e.clientX - rect.left + 16;
+    var y = e.clientY - rect.top + 16;
+    var tw = tipEl.offsetWidth || 240;
+    var th = tipEl.offsetHeight || 80;
+    if (x + tw > rect.width - 8) x = e.clientX - rect.left - tw - 14;
+    if (y + th > rect.height - 8) y = e.clientY - rect.top - th - 14;
+    tipEl.style.left = Math.max(6, x) + 'px';
+    tipEl.style.top = Math.max(6, y) + 'px';
+  });
+
+  nodeLayer.addEventListener('mouseout', function (e) {
+    var nodeEl = e.target.closest ? e.target.closest('.node') : null;
+    if (nodeEl) hideTip();
+  });
+
+  function hideTip() { tipEl.classList.remove('show'); }
+
+  // 缩放按钮
+  el('zin').addEventListener('click', function () { zoomCenter(1.25); });
+  el('zout').addEventListener('click', function () { zoomCenter(1 / 1.25); });
+  el('zreset').addEventListener('click', function () { fitView(); autoLegend(); });
+
+  // 面板关闭
+  el('panelClose').addEventListener('click', closePanel);
+
+  // 面板内委托：复制路径 / 跳转链路
+  panelBody.addEventListener('click', function (e) {
+    var copyBtn = e.target.closest('[data-copy]');
+    if (copyBtn) {
+      copyPath(copyBtn.getAttribute('data-copy'));
+      return;
+    }
+    var flowBtn = e.target.closest('[data-goto-flow]');
+    if (flowBtn) {
+      setFlow(flowBtn.getAttribute('data-goto-flow'));
+      return;
+    }
+    var issueBtn = e.target.closest('[data-issue-node]');
+    if (issueBtn) {
+      openIssues();
+    }
+  });
+
+  function copyPath(text) {
+    function done() { showToast('已复制：' + text); }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { legacyCopy(text, done); });
+    } else {
+      legacyCopy(text, done);
+    }
+  }
+
+  function legacyCopy(text, cb) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      cb();
+    } catch (err) {
+      showToast('复制失败，请手动选择：' + text);
+    }
+  }
+
+  var toastTimer = null;
+  function showToast(msg) {
+    var t = el('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 1900);
+  }
+
+  /* =========================================================
+   * 8. 顶部控件：链路 / 严重度 / 主题
+   * =======================================================*/
+  var flowGroup = el('flowGroup');
+  var sevGroup = el('sevGroup');
+
+  // 链路按钮
+  DATA.flows.forEach(function (f) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('data-flow', f.id);
+    b.textContent = f.name.replace('链路', '');
+    b.title = f.desc;
+    b.addEventListener('click', function () {
+      setFlow(state.flow === f.id ? null : f.id);
+    });
+    flowGroup.appendChild(b);
+  });
+
+  function setFlow(id) {
+    state.flow = id;
+    if (id) state.severity = null;
+    syncButtons();
+    refresh();
+    if (id) {
+      var f = flowById.get(id);
+      showToast(f.name + '：' + f.steps.length + ' 步');
+    }
+  }
+
+  // 严重度按钮
+  [['critical', '严重'], ['major', '中等'], ['minor', '轻微']].forEach(function (pair) {
+    var key = pair[0];
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip-sev';
+    b.setAttribute('data-sev', key);
+    b.innerHTML = '<i class="d ' + key + '"></i>' + pair[1] + '<span class="n">' + sevCount[key] + '</span>';
+    b.title = '高亮全部「' + pair[1] + '」问题的相关模块';
+    b.addEventListener('click', function () {
+      state.severity = state.severity === key ? null : key;
+      if (state.severity) state.flow = null;
+      syncButtons();
+      refresh();
+    });
+    sevGroup.appendChild(b);
+  });
+
+  function syncButtons() {
+    Array.prototype.forEach.call(flowGroup.querySelectorAll('button'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-flow') === state.flow);
+    });
+    Array.prototype.forEach.call(sevGroup.querySelectorAll('button'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-sev') === state.severity);
+    });
+  }
+
+  // 图例层色
+  (function renderLegendLayers() {
+    var box = el('legendLayers');
+    box.innerHTML = layers.map(function (l) {
+      return '<span class="sw lyr-' + l.id + '"><b></b>' + esc(l.name) + '</span>';
+    }).join('');
+  })();
+
+  // 图例折叠（默认按是否遮挡最底层自动决定）
+  var legendTouched = false;
+
+  function setLegendCollapsed(collapsed) {
+    var lg = el('legend');
+    lg.classList.toggle('collapsed', collapsed);
+    el('legendCaret').textContent = collapsed ? '展开' : '收起';
+  }
+
+  /** 若图例会压住任一层的色带，则自动折叠，避免遮挡层名。 */
+  function autoLegend() {
+    if (legendTouched) return;
+    if (window.innerWidth < 900) { setLegendCollapsed(true); return; }
+    setLegendCollapsed(false);
+    var lgr = el('legend').getBoundingClientRect();
+    var rects = bandLayer.querySelectorAll('.band rect');
+    if (!rects.length) return;
+    var hit = false;
+    Array.prototype.forEach.call(rects, function (r) {
+      var b = r.getBoundingClientRect();
+      var overlapX = !(lgr.right < b.left || lgr.left > b.right);
+      var overlapY = !(lgr.bottom < b.top || lgr.top > b.bottom);
+      if (overlapX && overlapY) hit = true;
+    });
+    if (hit) setLegendCollapsed(true);
+  }
+
+  el('legendHead').addEventListener('click', function () {
+    legendTouched = true;
+    setLegendCollapsed(!el('legend').classList.contains('collapsed'));
+  });
+
+  /* =========================================================
+   * 9. 问题抽屉
+   * =======================================================*/
+  var drawer = el('drawer');
+
+  function buildDrawer() {
+    var groups = [
+      { key: 'critical', label: '严重' },
+      { key: 'major', label: '中等' },
+      { key: 'minor', label: '轻微' }
+    ];
+    var html = '';
+    groups.forEach(function (g) {
+      var list = DATA.issues.filter(function (is) { return is.severity === g.key; });
+      if (!list.length) return;
+      html += '<div class="drawer-group">' +
+        '<h3><i class="d ' + g.key + '" style="width:8px;height:8px;border-radius:50%;display:inline-block"></i>' +
+        g.label + ' · ' + list.length + ' 条</h3>';
+      list.forEach(function (is) {
+        var target = (is.nodes && is.nodes[0]) || null;
+        html += '<button class="issue-item" type="button" data-target="' + esc(target || '') + '">' +
+          '<div class="ii-top">' +
+          '<i class="ii-dot d ' + g.key + '"></i>' +
+          '<span class="ii-id">' + esc(is.id) + '</span>' +
+          '<span>' + esc(is.title) + '</span>' +
+          '</div>' +
+          '<div class="ii-file">' + esc(is.file) + ':' + is.line + '</div>' +
+          '</button>';
+      });
+      html += '</div>';
+    });
+    el('drawerBody').innerHTML = html;
+    el('drawerCount').textContent = '共 ' + DATA.issues.length + ' 条';
+  }
+
+  buildDrawer();
+
+  el('drawerBody').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-target]');
+    if (!btn) return;
+    var id = btn.getAttribute('data-target');
+    if (!id || !nodeById.has(id)) return;
+    closeDrawer();
+    openPanel(id);
+    focusNode(id);
+  });
+
+  function openIssues() {
+    drawer.classList.add('open');
+    drawer.setAttribute('aria-hidden', 'false');
+  }
+
+  function closeDrawer() {
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+
+  el('btnIssues').addEventListener('click', function () {
+    if (drawer.classList.contains('open')) closeDrawer();
+    else openIssues();
+  });
+  el('drawerClose').addEventListener('click', closeDrawer);
+
+  /* =========================================================
+   * 10. 主题
+   * =======================================================*/
+  var mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  var themePref = 'auto';
+
+  try {
+    var saved = window.localStorage.getItem('libretv-arch-theme');
+    if (saved === 'light' || saved === 'dark' || saved === 'auto') themePref = saved;
+  } catch (err) { /* file:// 下可能不可用 */ }
+
+  function resolveTheme() {
+    var dark = themePref === 'dark' || (themePref === 'auto' && mq && mq.matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    el('btnTheme').textContent = '主题：' +
+      (themePref === 'auto' ? '跟随系统' : themePref === 'dark' ? '深色' : '浅色');
+  }
+
+  el('btnTheme').addEventListener('click', function () {
+    themePref = themePref === 'auto' ? 'light' : themePref === 'light' ? 'dark' : 'auto';
+    try { window.localStorage.setItem('libretv-arch-theme', themePref); } catch (err) { /* ignore */ }
+    resolveTheme();
+  });
+
+  if (mq) {
+    var onScheme = function () { if (themePref === 'auto') resolveTheme(); };
+    if (mq.addEventListener) mq.addEventListener('change', onScheme);
+    else if (mq.addListener) mq.addListener(onScheme);
+  }
+
+  resolveTheme();
+
+  /* =========================================================
+   * 11. 快捷键与生命周期
+   * =======================================================*/
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (drawer.classList.contains('open')) { closeDrawer(); return; }
+      if (panel.classList.contains('open')) { closePanel(); return; }
+      if (state.flow) { setFlow(null); return; }
+      if (state.severity) { state.severity = null; syncButtons(); refresh(); }
+    }
+  });
+
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      if (state.autoFit) fitView();
+    }, 120);
+  });
+
+  // 初始化
+  fitView();
+  autoLegend();
+  refresh();
+})();
+</script>
+</body>
+</html>
