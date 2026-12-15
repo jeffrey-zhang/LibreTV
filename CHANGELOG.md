@@ -10,6 +10,14 @@
 `1.0.0` 的段落为人工撰写的基线；此后每个版本的段落由 `scripts/release.mjs` 按 conventional commits
 自动生成并前插到本文件（分组：新功能 / 修复 / 性能 / 重构 / 文档 / 测试 / 构建与 CI / 其他）。
 
+## [1.0.1] - 2026-12-15
+
+### 文档
+
+- **releasing**: 补充跳过标记的匹配范围说明（commit 正文命中也会跳过） (976e9bf)
+
+**完整对比**：[v1.0.0...v1.0.1](https://github.com/jeffrey-zhang/LibreTV/compare/v1.0.0...v1.0.1)
+
 ## [1.0.0] - 2026-12-15
 
 本分支第一个正式版本。在上游 LibreSpark/LibreTV 的基础上，补齐了自托管场景最缺的几块：
