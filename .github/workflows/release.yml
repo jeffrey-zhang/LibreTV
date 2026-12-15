@@ -1,7 +1,7 @@
 name: release
 
 # 每次 push 到 main 自动出一个新版本：算版本号 → 写 CHANGELOG → 打 tag → 构建 standalone 包
-# → 建 GitHub Release（含 SHA256SUMS）→ 派发 docker-publish 出多架构镜像。
+# → 建 GitHub Release（含 SHA256SUMS，另附第三方 TVBox APK）→ 派发 docker-publish 出多架构镜像。
 #
 # 版本规则（细节见 docs/releasing.md）：
 #   - 本分支用独立版本线（1.x），与上游 LibreSpark/LibreTV 的 2.x 编号解耦；
@@ -35,6 +35,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # 第三方 TVBoxOSC 的 Java 版 APK：随每个 Release 一并分发，让用户不必去上游各处找。
+    # 来源 https://github.com/j4Uq/TVBoxOSC/releases ；升级版本时只改这两行（地址末段与文件名同源于上游 tag）。
+    env:
+      TVBOX_APK_NAME: TVBox_q215613905_20261111-1518-java.apk
+      TVBOX_APK_URL: https://github.com/j4Uq/TVBoxOSC/releases/download/20261111-1518/TVBox_q215613905_20261111-1518-java.apk
     # workflow_dispatch 时 github.event.head_commit 不存在，条件必须防御性书写
     # 缩进必须与首行对齐：折叠标量里「比首行更缩进」的行会保留内嵌换行（表达式 lexer 虽容忍，
     # 但没必要留这个不确定性）
@@ -146,6 +151,20 @@ jobs:
           mkdir -p dist
           tar -czf "dist/libretv-${VERSION}-standalone.tar.gz" -C .next/standalone .
           (cd dist && sha256sum "libretv-${VERSION}-standalone.tar.gz" > SHA256SUMS)
+
+          # 第三方 TVBoxOSC 的 Java 版 APK（变量见 job 级 env）：随 Release 一并分发，
+          # 用户不必去上游发布页到处找。`-f` 让 HTTP 错误直接失败，`--retry` 扛一次抖动。
+          curl -fsSL --retry 3 -o "dist/${TVBOX_APK_NAME}" "${TVBOX_APK_URL}"
+          # 兜底校验：空的或明显不完整的包宁可不发布（当前约 33MB，低于 1MB 视为没下全）
+          # 体积用 `wc -c` 取：`stat -c %s` 是 GNU 专有，在 macOS 本机复跑会报 illegal option
+          sz="$(wc -c < "dist/${TVBOX_APK_NAME}" | tr -d ' ')"
+          if [ "${sz:-0}" -lt 1000000 ]; then
+            echo '::error::TVBox APK 下载为空或不完整，拒绝发布'
+            ls -l "dist/${TVBOX_APK_NAME}"
+            exit 1
+          fi
+          # 追加（>>）而不是覆盖：SHA256SUMS 里必须同时有 tarball 与 APK，格式保持 sha256sum -c 可校验
+          (cd dist && sha256sum "${TVBOX_APK_NAME}" >> SHA256SUMS)
           ls -lh dist
 
       - name: 上传构建产物
@@ -205,7 +224,7 @@ jobs:
           else
             gh release create "$TAG" --title "$TAG" --notes-file "$NOTES_FILE"
           fi
-          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/*.apk --clobber
 
       # 用 GITHUB_TOKEN 推的 tag 不会触发其他 workflow，workflow_dispatch 是例外，
       # 所以显式派发一次；失败只告警，不阻塞 release（镜像可稍后在 Actions 页面手动触发）

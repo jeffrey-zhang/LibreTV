@@ -372,6 +372,13 @@ cd libretv && PASSWORD=your-password PORT=8080 node server.js
 
 预构建包与 CPU 架构无关（x86_64 / arm64 / armv7），环境变量与 Docker 部署一致。
 
+### TVBox 客户端（Android 电视 / 盒子）
+
+附件里另有一份第三方开源客户端 **TVBoxOSC** 的 Java 版 APK：\`TVBox_q215613905_20261111-1518-java.apk\`（本 Release 附件之一）。
+装好后把 \`http://<你的主机>:8080/api/tvbox/cms\` 填进「配置地址」即可；配了 \`TVBOX_TOKEN\` / \`PASSWORD\` 时用 \`?t=<口令>\`，详见 README 的 TVBox 客户端一节。
+
+> 该客户端由 [TVBoxOSC](https://github.com/j4Uq/TVBoxOSC/releases) 维护，**非本仓库开发**，与本项目无隶属关系；安装与使用风险自负。
+
 ## 文档
 
 - [README](https://github.com/${REPO_SLUG}#readme)：功能、部署与使用

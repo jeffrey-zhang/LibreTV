@@ -82,7 +82,7 @@ TVBox 只认单个苹果 CMS 接口，上游的配置导入是「一个采集站
 
 - 分类与片源都从服务端取（`/api/categories` + `/api/sources`），取不到就明确报错、**不回退硬编码**；
 - 内容统一走 `/api/discover/list`，服务端内部只调 `aggregateList`——与 TVBox 聚合接口**同一条取数链路**，所以「同分类同页两边内容一致」是结构性保证；
-- 两级分类（9 个一级 + 二级 chip）、按更新时间筛选（全部 / 今日 / 近 7 天 / 近 30 天）、按片源勾选子集、同名影片合并（卡上标「等 N 个源」）；「耽美」是目录型分类（`public/bl-catalog.json`，由 `tools/refresh-bl.py` 生成），按年份筛选；
+- 两级分类（9 个一级 + 二级 chip）、按更新时间筛选（全部 / 今日 / 近 7 天 / 近 30 天）、按片源勾选子集、同名影片合并（卡上标「等 N 个源」）；内容来自各采集源的视频收集后的聚合；
 - 片源行末尾「＋ 管理源」可在浏览器里增删源，写回服务端后**发现页、TVBox、搜索立即生效**，无需重启；顶栏与播放页都有入口，返回发现页会恢复离开前选中的分类、时间范围、片源与已加载页数。
 
 ### 5. 统一分类体系 + 源配置服务端持久化
@@ -92,9 +92,9 @@ TVBox 只认单个苹果 CMS 接口，上游的配置导入是「一个采集站
 
 | 口径 | 数量 | 说明 |
 | --- | --- | --- |
-| 一级分类 | **9** | 电影、电视剧、综艺、动漫、短剧、纪录片、体育、耽美、其他 |
-| 叶子（二级） | **84** | 83 个采集站真实分类名 + 1 个目录型叶子（耽美「精选」） |
-| TVBox 分类栏 | **92** | 9 个一级置顶 + 83 个可见二级；目录型内部叶子标 `hidden`，不单独展示 |
+| 一级分类 | **9** | 按内容类型划分的一级分类（完整列表以发现页 / TVBox 分类栏为准） |
+| 叶子（二级） | **84** | 二级分类项，按中文分类名精确匹配 |
+| TVBox 分类栏 | **92** | 9 个一级置顶 + 83 个可见二级（二级叶子共 84 个，其中 1 个不单独展示） |
 
 - 匹配规则是**中文分类名精确匹配**：`古装片` 不会命中 `古装仙侠`、`短片` 不会命中 `短剧`；`pattern` 只作「采集站将来新增分类名」的兜底；
 - **一级分类必须展开取数**：多数站的父分类 `t` 返回 0 条，所以点一级分类时服务端把该一级下所有叶子展开、逐站解析各自的 `type_id`，再**按页轮转取 3 个**并发请求合并——翻页换一批叶子，持续翻页即可覆盖全部二级；
@@ -126,7 +126,7 @@ TVBox 只认单个苹果 CMS 接口，上游的配置导入是「一个采集站
 每个版本都会产出与 CPU 架构无关的预构建包（x86_64 / arm64 / armv7），包含本分支的**全部**服务端功能：
 
 ```bash
-# 从 https://github.com/jeffrey-zhang/LibreTV/releases 下载两个附件（tarball 与 SHA256SUMS）
+# 从 https://github.com/jeffrey-zhang/LibreTV/releases 下载附件（tarball 与 SHA256SUMS，另附一份第三方 TVBox 客户端 APK）
 VER=1.0.0
 sha256sum -c SHA256SUMS
 tar -xzf "libretv-${VER}-standalone.tar.gz" -C libretv
@@ -172,9 +172,9 @@ docker compose up -d              # 拉取 ghcr.io/jeffrey-zhang/libretv:latest
 
 ## TVBox 客户端（Android 电视 / 盒子）
 
-**边界先说清楚**：本仓库**只实现服务端**的 TVBox 兼容层——苹果 CMS 接口 `/api/tvbox/cms`、播放入口中转 `/api/tvbox/play`、分片代理 `/api/proxy`。**不包含客户端**，也没有打包任何 APK。
+**边界先说清楚**：本仓库**只实现服务端**的 TVBox 兼容层——苹果 CMS 接口 `/api/tvbox/cms`、播放入口中转 `/api/tvbox/play`、分片代理 `/api/proxy`。**不开发客户端**，也不对客户端的适配与问题负责。
 
-**客户端下载**：自行安装第三方开源客户端 **TVBoxOSC**，下载页：<https://github.com/j4Uq/TVBoxOSC/releases>
+**客户端下载**：每个 Release 的附件里都附带一份第三方开源客户端 **TVBoxOSC** 的 Java 版 APK（`TVBox_q215613905_20261111-1518-java.apk`），直接从本仓库 [Releases](https://github.com/jeffrey-zhang/LibreTV/releases/latest) 下载即可，不必另找。想换别的版本（java32 / java64 / python 等）可去上游下载页自行挑选：<https://github.com/j4Uq/TVBoxOSC/releases>
 
 > ⚠️ 该客户端由**第三方维护，非本仓库维护**，与本项目无隶属关系。APK 来自互联网，请自行评估来源与安全性（建议核对发布页、校验哈希、必要时自行编译），安装风险自负。
 
@@ -242,7 +242,7 @@ http://<你的主机>:8080/api/tvbox/cms?t=<口令>
 
 - **独立版本线**：本分支从 `1.0.0` 起独立递增（`v1.2.3` 只表示本分支的第几个版本），与上游编号没有换算关系。版本号的单一来源是 `package.json`，`/api/status` 的 `version` 字段与 Docker 镜像 tag 与之一致。
 - **每次 push 到 `main` 自动发布**：`.github/workflows/release.yml` 按 conventional commits 计算版本（`BREAKING CHANGE` / `feat!:` → major、`feat` → minor、其余 → patch），更新 [`CHANGELOG.md`](./CHANGELOG.md)，打 tag，构建 standalone 包 + `SHA256SUMS`，建 GitHub Release，并派发多架构镜像构建。
-- **产物**：Release 附件 `libretv-<version>-standalone.tar.gz` 与 `SHA256SUMS`；镜像 `ghcr.io/jeffrey-zhang/libretv:<version>` / `:<major>.<minor>` / `:latest`。
+- **产物**：Release 附件 `libretv-<version>-standalone.tar.gz`、`SHA256SUMS`，以及随包分发的第三方 TVBoxOSC Java 版 APK（`TVBox_q215613905_20261111-1518-java.apk`，见 [TVBox 客户端](#tvbox-客户端android-电视--盒子)）；镜像 `ghcr.io/jeffrey-zhang/libretv:<version>` / `:<major>.<minor>` / `:latest`。
 - **跳过某次发布**：commit message 写 `[skip release]`（发布流程自己的 `chore(release):` 提交天然不会自我触发）。
 - **手动触发**：Actions → release → Run workflow，或 `gh workflow run release.yml --ref main`；版本规则细节、bump 判定、回滚与重发见 [`docs/releasing.md`](./docs/releasing.md)，逐版本变更见 [`CHANGELOG.md`](./CHANGELOG.md)。
 
