@@ -6,13 +6,18 @@
 # 会保留：.env（源与密码）、public/tvbox.json（本机 IP）、public/live-curated.m3u（直播列表）、
 #         .cache（分片缓存）、logs、start.sh、tools 等一切本地文件
 #
+# 启动方式（单一路径，不会出现两个实例抢端口）：
+#   launchd 标签已加载 → launchctl kickstart -k 重启
+#   标签未加载        → launchctl bootstrap 加载 plist
+#   上面都失败        → 回退 nohup（降级，会打印告警；日志同样写 logs/）
+#   详见本文件第 6 步的注释。
+#
 # 用法：
 #   bash scripts/deploy-local.sh              # 部署到 ~/Applications/LibreTV
 #   bash scripts/deploy-local.sh /path/to/app # 自定义目录
 #   bash scripts/deploy-local.sh --no-build   # 跳过构建，直接用现有 .next/standalone
 #   bash scripts/deploy-local.sh /path/to/app --no-build
 #   --no-build 可单独使用，也可放在目录参数之后（参数顺序无关）
-#
 
 set -euo pipefail
 
@@ -25,8 +30,9 @@ POSITIONAL=()
 for arg in "$@"; do
   case "$arg" in
     --no-build) BUILD=0 ;;
-    # 帮助范围用「第 2 行到第一个空行」，避免以后往头部加说明时行号漂移
-    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
+    # 帮助范围用「第 2 行到第一个空行」，避免以后往头部加说明时行号漂移。
+    # 末尾再 `sed '$d'` 去掉那个结束空行对应的孤零零一行 `#`（范围是闭区间，会把它带出来）。
+    -h|--help) sed -n '2,/^$/p' "$0" | sed '$d'; exit 0 ;;
     -*) echo "未知参数：$arg" >&2; exit 2 ;;
     *) POSITIONAL+=("$arg") ;;
   esac
@@ -106,12 +112,54 @@ for f in "$REPO_DIR"/public/*; do
 done
 
 # 6) 启动并验证
+#
+# **单一启动路径**：优先交给 launchd 托管，绝不让「launchd 一个 + nohup 一个」并存。
+# 两者并存时必然抢 8080：后启动的那个绑定失败退出，KeepAlive 又把它拉起来，
+# 形成每 10 秒一次的崩溃循环，日志被刷满、真正的错误反而看不见。
+#
+# 分支顺序：
+#   ① 标签已加载 → `kickstart -k` 重启（重复 bootstrap 会报 already bootstrapped，且
+#      不会加载新 plist 内容）；
+#   ② 标签未加载 → `bootstrap` 加载 plist（第 3 步 bootout 之后这是常态路径）；
+#   ③ 前两条都失败（launchd 用户域损坏，bootstrap 报 EIO）→ 才回退 nohup，并明确告警。
 echo "[6/6] 启动服务 ..."
-if launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null; then
-  echo "  launchd 已加载"
+DOMAIN="gui/$(id -u)"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LAUNCHD_MODE=""
+if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+  # 标签仍在（第 3 步 bootout 失败或未生效）：只重启，不重复加载
+  if launchctl kickstart -k "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    LAUNCHD_MODE="kickstart"
+  fi
+elif [ -f "$PLIST" ] && launchctl bootstrap "$DOMAIN" "$PLIST" >/dev/null 2>&1; then
+  LAUNCHD_MODE="bootstrap"
+fi
+
+if [ -n "$LAUNCHD_MODE" ]; then
+  # 注意用 ${VAR} 花括号形式：后面紧跟全角括号时，部分 locale 下 bash 会把
+  # 多字节字符当成变量名的一部分，`$LAUNCHD_MODE）` 会被解析成另一个未定义变量，
+  # 在 `set -u` 下直接报 unbound variable（实测踩过）。
+  echo "  launchd 已接管（${LAUNCHD_MODE}）"
 else
-  echo "  launchd 启动失败，改用直接启动（本机 launchd 域异常时的兜底）"
-  ( cd "$APP_DIR" && nohup ./start.sh >/dev/null 2>&1 & )
+  # —— 降级路径 ——
+  # 与 launchd 的 StandardOutPath / StandardErrorPath 指向**同一对文件**，
+  # 这样「launchd 托管」和「nohup 兜底」两种启动方式的日志口径一致，
+  # 排查时不需要先猜服务是被谁拉起来的。原来这里是 `>/dev/null 2>&1`，
+  # 结果兜底启动的进程完全没有日志——本次服务静默挂掉 3 次时就是无从查证。
+  mkdir -p "$APP_DIR/logs"
+  if [ ! -f "$PLIST" ]; then
+    echo "  ⚠️ 未找到 launchd 配置：$PLIST" >&2
+    echo "     如需自动重启，请按 README「故障与恢复」一节安装：" >&2
+    echo "       cp deploy/start.sh \"$APP_DIR/start.sh\" && chmod +x \"$APP_DIR/start.sh\"" >&2
+    echo "       sed \"s|__APP_DIR__|$APP_DIR|g\" deploy/com.libretv.server.plist > \"$PLIST\"" >&2
+    echo "       launchctl bootstrap \"$DOMAIN\" \"$PLIST\"" >&2
+  fi
+  echo "  ⚠️ 降级：launchd 未能接管，改用 nohup 直接启动（日志追加到 $APP_DIR/logs/）" >&2
+  echo "     这是**降级路径**：进程不会随登录自启，也不会在崩溃后被拉起，" >&2
+  echo "     且可能随当前会话结束被系统回收。根本原因是 launchd 用户域异常" >&2
+  echo "     （典型报错 Bootstrap failed: 5: Input/output error）。" >&2
+  echo "     建议重启机器修复 launchd 域（重启后 plist 会自动加载，服务随之恢复托管）。" >&2
+  ( cd "$APP_DIR" && nohup ./start.sh >>"$APP_DIR/logs/libretv.out.log" 2>>"$APP_DIR/logs/libretv.err.log" & )
 fi
 
 sleep 3

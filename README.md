@@ -14,9 +14,9 @@
 | 能力 | 上游 v2.24.3 | 本版本 |
 | --- | --- | --- |
 | 聚合搜索 / 跨源同名合并 / HLS 播放 / 进度同步 / 换源测速 / 源订阅 / 直播 IPTV / 首页推荐 / PWA | ✅ 已有 | ✅ 保留（未改动逻辑） |
-| 服务端分片磁盘缓存（多设备共用） | ❌ 无（只有浏览器本地缓存） | ✅ 新增，命中响应带 `X-Cache: HIT` |
+| 服务端磁盘缓存（多设备共用） | ❌ 无（只有浏览器本地缓存） | ✅ 新增：媒体分片 + 封面图两个独立桶，命中响应带 `X-Cache: HIT` / `X-Image-Cache: HIT` |
 | 服务端并发预取（6 路） | ❌ 无 | ✅ 新增，播放列表一到即开始预取 |
-| TVBox 苹果 CMS **聚合**接口（一条配置 = 多站） | ❌ 无（只有「导入 TVBOX 配置」） | ✅ 新增 `/api/tvbox/cms`，35 个分类 |
+| TVBox 苹果 CMS **聚合**接口（一条配置 = 多站） | ❌ 无（只有「导入 TVBOX 配置」） | ✅ 新增 `/api/tvbox/cms`，分类栏 92 项（9 个一级 + 83 个可见二级） |
 | 聚合发现页（按分类跨源浏览） | ❌ 无 | ✅ 新增 `/discover.html` |
 | 浏览器点播默认经本站代理播放 | ❌ 直连采集站 | ✅ 默认包装为 `/api/proxy`（可关） |
 | 客户端缓存并发数可调 | 固定默认 3 路、上限 4 路（不可配） | ✅ 2~6 路可选，默认 6 |
@@ -47,14 +47,20 @@
 
 **怎么做的**：
 
-- **磁盘缓存**（`src/lib/segment-cache.ts`）：URL 经 SHA256 命名落盘，`mtime` 做 LRU、旁路 `.meta` 记录写入时刻做 TTL（默认 72 小时，与 mtime 分离，命中刷新 LRU 不会顺带续期 TTL），写入用「临时文件 + rename」保证原子性；只缓存媒体分片（`.ts/.m4s/.m4v/.m4a/.mp4/.aac/.key`），**不缓存播放列表**（直播列表每次都要最新）。
-- **并发预取**（`src/lib/segment-warmer.ts`）：播放列表一到达，服务端就按 **6 路并发**把后面的分片先下到本地缓存，默认向后预取 100 片；播放器拖动进度条时，通过它请求的那一片把播放位置回传给服务端，预取窗口跟着移动；空闲 10 分钟自动停；同时最多 4 个会话。
+- **磁盘缓存分两个桶**（`src/lib/segment-cache.ts`）：URL 经 SHA256 命名落盘，`mtime` 做 LRU、旁路 `.meta` 记录写入时刻做 TTL（与 mtime 分离，命中刷新 LRU 不会顺带续期 TTL），写入用「临时文件 + rename」保证原子性。
+  - **媒体分片桶**（`.cache/segments`，可用 `SERVER_CACHE_DIR` 覆盖）：只缓存 `.ts/.m4s/.m4v/.m4a/.mp4/.aac/.key`，默认上限 **4GB**、TTL **72 小时**、单条 **32MB**；**不缓存播放列表**（直播列表每次都要最新）。
+  - **封面图桶**（`.cache/images`，可用 `SERVER_IMAGE_CACHE_DIR` 覆盖）：白名单 `.jpg/.jpeg/.png/.webp/.avif/.gif`，落盘前还要求上游 `content-type` 是 `image/*`（防「URL 以 .jpg 结尾却返回 HTML 错误页」），默认上限 **512MB**、TTL **24 小时**、单条 **1MB**；`SERVER_IMAGE_CACHE=0` 可单独关闭。
+  - **为什么要分桶**：发现页切换一次分类要重建约 60 张封面，和分片共用一个配额时，这些封面会把「正在播但暂时没读」的分片挤出 LRU，播放随即卡顿。分桶后两者的目录、配额、TTL、单条上限完全独立，图片涨到上限也只淘汰图片。
+- **并发预取**（`src/lib/segment-warmer.ts`）：播放列表一到达，服务端就按 **6 路并发**把后面的分片先下到本地缓存，默认向后预取 100 片；播放器拖动进度条时，通过它请求的那一片把播放位置回传给服务端，预取窗口跟着移动；空闲 10 分钟自动停。
+- **预取会话有软顶和硬顶**（快速切台不会把并发堆到上百路）：会话数达到 **4** 个（软顶）时，**只淘汰闲置会话**（没有在途下载、且 60 秒没动静）——全都不可淘汰就宁可多留一个，也不踢用户正在看的那条；达到 **8** 个（硬顶）时**无条件淘汰**最久没活动的那个，哪怕它正在下载。硬顶是软顶的两倍，给「刚切走又切回来」留了缓冲。
 - **singleflight 防惊群**（`src/lib/proxy-handlers.ts`）：同一分片的并发请求只回源一次，其余等待者等到写盘完成再重查缓存——两台设备同时看同一集时差别最明显；边下发边攒（上限 32MB），客户端断开即停止写入，不存半截内容；带 `Range` 的请求直接回源、不入缓存。
 - **连接复用**（`src/lib/ssrf.ts`）：新增 `createSSRFAgent`，按 strict / allowPrivate / proxy 三种口径隔离连接池并开启 keep-alive。上游每取一个分片都要重新 DNS + TCP + TLS 握手，改为复用后省掉这部分固定开销；**逐跳 SSRF 校验不变**（连接前黑名单 + 连接时 DNS 结果校验，防 DNS Rebinding）。
 - **浏览器侧 cache-first**（`src/lib/hls-loader.ts`）：hls.js loader 命中本地缓存时直接合成响应，并用预取阶段记录的**真实耗时**（`costMs`）合成 hls.js 的 loader stats——若报 0ms，ABR 会误判为无限带宽而错误拉高码率。
 - **客户端预取增强**（`src/lib/video-prefetcher.ts`）：在途分片去重（同一片不重复下载）；播放器缺片时把该片「插队」并中止一个在途任务腾出连接（否则 6 路并发会占满同域连接上限，播放器请求排队，hls.js 10 秒收不到首字节就取消重试，表现为长时间卡住）；卡顿时让出带宽。
 - **默认走代理**（`src/app/watch/page.tsx`）：浏览器点播 m3u8 默认包装成本站 `/api/proxy`，分片才会命中服务端缓存、播放列表才会触发 6 路预取。设置 `NEXT_PUBLIC_SERVER_MEDIA_PROXY=0` 可整体回滚为直连。
-- **可观测**：`/api/status` 增加 `serverCache`（文件数、占用字节、上限、TTL、目录）与 `serverWarm`（并发数、会话数、进度）字段；响应头 `X-Cache: HIT/MISS` 表示是否命中。
+- **写入后立即把用量压回上限**：写完一片如果已超限，会**等淘汰真正落地**再继续（不再有「最多 3 秒空窗期」的超限状态）。并发写入时的淘汰扫描是互斥的，所以 `/api/status` 报的数字与淘汰判定用的是同一份账，不会出现「状态显示已超限、但淘汰认为没超」的偏差。
+- **可观测**：`/api/status` 增加 `serverCache`（文件数、占用字节、上限、TTL、目录，含图片桶的 `images` 子对象）、`serverWarm`（并发数、会话数、进度）、`startedAt` / `uptimeSeconds`（进程启动时刻与运行秒数，用来判断服务是否刚被重启过）字段；响应头 `X-Cache: HIT/MISS` 表示分片是否命中，`X-Image-Cache: HIT/MISS` 表示封面图是否命中。
+- **缓存响应的 `Cache-Control` 分档**（`src/lib/proxy-handlers.ts`）：媒体（`video/`、`audio/`）与图片保持 `public`（内容不因用户而异，边缘缓存可跨客户端复用）；其余（JSON / 文本 / `application/octet-stream`）**跟随鉴权形态**——配了 `PASSWORD` 时是 `private` + `Vary: Cookie`，免密部署是 `public`；HTTP **206**（Range 拖动）一律 `private`，避免共享缓存把半截内容当完整响应发给别人。原来一律 `public`，等于让 CDN 可能把 A 用户的鉴权响应喂给 B 用户。
 
 **实测效果**（同一网络、同一集）：
 
@@ -66,7 +72,7 @@
 
 > 缓存只能省掉「重复回源」，省不掉首次下载；片源速度随时段波动很大，数字会有起伏。
 
-**相关配置**：`SERVER_CACHE`、`SERVER_CACHE_DIR`、`SERVER_CACHE_MAX_BYTES`、`SERVER_CACHE_TTL_MS`、`SERVER_PREFETCH`、`SERVER_PREFETCH_CONCURRENCY`、`SERVER_PREFETCH_AHEAD`、`NEXT_PUBLIC_SERVER_MEDIA_PROXY`；客户端并发数在「设置 → 偏好设置 → 播放与过滤 → 缓存下载并发」调整（2~6 路，默认 6）。
+**相关配置**：`SERVER_CACHE`、`SERVER_CACHE_DIR`、`SERVER_CACHE_MAX_BYTES`、`SERVER_CACHE_TTL_MS`、`SERVER_IMAGE_CACHE`、`SERVER_IMAGE_CACHE_DIR`、`SERVER_IMAGE_CACHE_MAX_BYTES`、`SERVER_IMAGE_CACHE_TTL_MS`、`SERVER_IMAGE_MAX_ENTRY_BYTES`、`SERVER_PREFETCH`、`SERVER_PREFETCH_CONCURRENCY`、`SERVER_PREFETCH_AHEAD`、`NEXT_PUBLIC_SERVER_MEDIA_PROXY`；客户端并发数在「设置 → 偏好设置 → 播放与过滤 → 缓存下载并发」调整（2~6 路，默认 6）。
 
 ### 2. TVBox 苹果 CMS 聚合接口（上游没有）
 
@@ -76,7 +82,8 @@
 
 - 一个接口内部查所有点播源，**同名影片合并成一条**（复用上游 `cms-parser` 的标题归一化），播放时把各站线路并列成多条线路，在 TVBox 里就是「切换线路」；
 - 兼容苹果 CMS v10 的真实请求形态：`?ac=list&pg=&t=`（分类列表）、`?wd=`（聚合搜索）、`?ac=detail&ids=`（详情）、`?ac=class`（纯分类）。**详情只按 `ids` 判定**——TVBox（OkHttp）的搜索请求是 `?wd=xxx&ac=detail`，带 `ac=detail` 却不带 `ids`，若按 `ac` 判定会把搜索请求送进详情分支，结果是电视端「什么都搜不到」；
-- **35 个分类**：5 个大类（电影 / 电视剧 / 综艺 / 动漫 / 纪录片）+ 30 个细分（如「电影·动作片」「电视剧·韩国剧」「综艺·大陆综艺」「动漫·国产动漫」），名称带层级前缀以便在 TVBox 扁平分类栏里看出归属。各站分类 ID 完全不统一（同一个「电影」有的站是 1、有的站是 2、有的是 7），所以按**中文分类名**去匹配各站自己的 `class` 列表，规则含 include / exclude / preferred（优先取有内容的叶子分类，避开空壳父分类）；
+- **分类栏 92 项**：9 个一级（电影 / 电视剧 / 综艺 / 动漫 / 短剧 / 纪录片 / 体育 / 耽美 / 其他）+ 83 个可见二级（如「电影·动作片」「电视剧·韩国剧」），名称带层级前缀以便在 TVBox 扁平分类栏里看出归属（详见下方「统一分类体系」）。各站分类 ID 完全不统一（同一个「电影」有的站是 1、有的站是 2、有的是 7），所以按**中文分类名**去匹配各站自己的 `class` 列表；
+- **软死线到点先返回已拿到的结果**：聚合列表不必等最慢的那个源，超时未完成的源继续在后台跑、下次命中缓存。这类**部分结果**会在响应头带 `X-Cache-Partial: 1`，且缓存 TTL 被压到 **≤ 20 秒**、**不会覆盖**已有的完整缓存——所以电视端不会因为一次抖动就把半份列表钉住半小时；
 - **播放地址走本站中转**（`src/app/api/tvbox/play/route.ts`）：下发的播放地址不是采集站的 m3u8，而是本站中转——取回原始列表后把分片地址改写成本站 `/api/proxy`，于是 TVBox 的分片也命中服务端缓存、并触发 6 路预取。这一步也是「TVBox 能享受到缓存」的关键；
 - **地址按电视实际访问的 Host 生成**（优先 `x-forwarded-host`，其次 `host`），所以在 `localhost`、局域网 IP、`xxx.local` 下都能直接用，不会下发一个电视打不开的 `http://localhost:8080`；
 - **口令鉴权**（`src/lib/tvbox-auth.ts`）：电视上没有登录流程、拿不到 cookie，因此允许用 `?t=` 参数带口令（取 `TVBOX_TOKEN`，未设置时退回 `PASSWORD`）。
@@ -103,6 +110,39 @@
 
 **实测**：一条配置聚合 7 个采集站，同名影片合并、可切换线路，分类栏 **92 项**（9 个一级 + 83 个可见二级，二级名带 `一级·` 前缀；`TVBOX_CLASS_LEAVES=0` 可只返回 9 个一级）。
 
+### TVBox 客户端（Android 电视 / 盒子）
+
+**边界先说清楚**：本仓库**只实现服务端**的 TVBox 兼容层——苹果 CMS 接口 `/api/tvbox/cms`、播放入口中转 `/api/tvbox/play`、分片代理 `/api/proxy`。**不包含客户端**，也没有打包任何 APK。
+
+**客户端下载**：自行安装第三方开源客户端 **TVBoxOSC**，下载页：<https://github.com/j4Uq/TVBoxOSC/releases>
+
+> ⚠️ 该客户端由**第三方维护，非本仓库维护**，与本项目无隶属关系。APK 来自互联网，请自行评估来源与安全性（建议核对发布页、校验哈希、必要时自行编译），安装风险自负。
+
+**用途**：装好客户端后，把本服务的聚合接口地址填进「配置地址」，即可获得与发现页一致的搜索、分类与播放体验——**一条配置看全部采集源**，不必逐个添加。
+
+**适用范围**：
+
+| 场景 | 是否适用 | 说明 |
+| --- | --- | --- |
+| Android TV / 电视盒子 | ✅ | 遥控器操作的大屏场景，TVBox 的主战场 |
+| Android 手机 | ✅ | 可用，但手机上有更顺手的网页版 |
+| iOS / 桌面浏览器 | ❌ | 用本站网页版即可（浏览器直接打开 `/discover.html`） |
+| 只想要网页版体验 | ❌ | 不需要装任何客户端 |
+
+**配置步骤**（可直接复制）：
+
+```text
+# 免密部署（DISABLE_AUTH=1 或未设 PASSWORD）
+http://<你的主机>:8080/api/tvbox/cms
+
+# 配了 TVBOX_TOKEN 或 PASSWORD 时，把口令接在 t 参数上
+http://<你的主机>:8080/api/tvbox/cms?t=<口令>
+```
+
+- `<你的主机>` 填局域网 IP 或 `xxx.local` 主机名（电视要能解析/访问到，别填 `localhost`）；
+- **`t` 参数的坑**：苹果 CMS 用 `t` 表示分类 id，本服务也用 `t` 传口令。TVBox 会在你填的地址后面自己追加 `&t=<分类id>`，于是同一个请求里会出现两个 `t`。服务端会**剔掉与当前口令相同的那一个**，剩下的才是分类（`pickCategoryId`）——所以口令和分类 id 不会打架，带口令与不带口令两种写法都能正常按分类浏览；
+- 也可以直接用 `/api/status` 的 `tvboxApi` 字段（已按请求 Host 生成），或把仓库里的 `public/tvbox.json` 改成本机地址后作为「配置地址」使用。
+
 ### 3. 聚合发现页 `/discover.html`（上游没有）
 
 **解决的问题**：上游只有「先知道片名再搜」。想「按分类逛一逛」时没有入口，电视/大屏上尤其别扭。
@@ -110,7 +150,7 @@
 **怎么做的**（`public/discover.html`，独立静态页，不依赖前端构建，且是**薄客户端**）：
 
 - 分类与片源都从服务端取：启动时 `GET /api/categories`（唯一分类定义）+ `GET /api/sources`（唯一源配置）；取不到就明确报错，**不回退硬编码**（否则两边又会不一致）；
-- 内容统一走 `GET /api/discover/list`，服务端内部只调 `aggregateList`——与 TVBox 聚合接口**同一条取数链路**，因此「同分类同页两边内容一致」是结构性保证，而不是靠人工对齐；
+- 内容统一走 `GET /api/discover/list`，服务端内部只调 `aggregateList`——与 TVBox 聚合接口**同一条取数链路**，因此「同分类同页两边内容一致」是结构性保证，而不是靠人工对齐；软死线到点时该接口会返回部分结果并带 `X-Cache-Partial: 1`（TTL ≤ 20 秒、不覆盖完整缓存），发现页照常渲染、刷新即补齐；
 - 分类两级：一级 9 个（电影 / 电视剧 / 综艺 / 动漫 / 短剧 / 纪录片 / 体育 / 耽美 / 其他）+「全部」，选中一级后出现其二级 chip（详见下方「统一分类体系」）；
 - 支持按**更新时间**筛选（全部 / 今日 / 近 7 天 / 近 30 天）、按**片源**勾选子集；跨源结果由服务端合并后按 `vod_time` 倒序；
 - 同名影片合并显示（卡上标「等 N 个源」）；
@@ -188,20 +228,22 @@
 | 浏览器点播走本站代理 | `src/app/watch/page.tsx`、`src/lib/m3u8.ts` | 新增 `shouldProxyVodUrl` / `toServerProxyUrl` / `unwrapServerProxyUrl` 三个纯函数；只包装点播 http(s) m3u8，直播与 mp4 直链保持原样；`currentUrl` 始终是采集站原始地址，历史 / 下载 / 测速 / 进度同步不受影响 |
 | 直连 ↔ 代理链路切换 | `src/components/player-shell.tsx` | 代理链路失败可回退直连（每集一次额度、跨播放器重建保持，防死循环） |
 | 缓存并发可调 | `src/lib/video-cache.ts`、`src/components/source-manager.tsx` | 默认 6 路、范围 2~6；设置面板显示已缓存分片数、占用空间、集数，支持一键清空 |
-| 状态接口增强 | `src/app/api/status/route.ts` | 新增 `serverCache`、`serverWarm`、`tvboxApi` 字段 |
+| 状态接口增强 | `src/app/api/status/route.ts` | 新增 `serverCache`（含图片桶 `images`）、`serverWarm`、`discoverWarm`、`startedAt`、`uptimeSeconds`、`tvboxApi` 字段；未授权时只给开关与用量数字，不外泄源清单、目录路径与运维时间 |
 | 精选直播源 | `public/live-curated.m3u`、`tools/refresh-live.py` | 从多个公开播放列表收集频道，逐个探活到**分片一级**，再用本站直播流代理复核确实能播，同频道保留最快线路；央视 / 卫视最容易整批失效，故接入更多备用列表 |
 | 榜单 / 分类目录 | `public/bl-catalog.json`、`tools/refresh-bl.py` | 生成发现页的静态目录数据 |
 | 预置点播源按速度排序 | `deploy/libretv.env.example` | 默认预置 7 个采集站，按实测搜索响应速度从快到慢排列；调整顺序后，浏览器里按旧编号保存的观看历史、播放进度与源健康度会自动对齐（对齐表在 `public/ltv-extra.js` 的 `BASELINE_MAP`） |
 | 发现页状态保持 | `public/discover.html` | 「回到发现页」会恢复离开前选中的分类、时间范围、片源与已加载页数（同一标签页内有效） |
 | 首页「片源推荐」 | `public/ltv-extra.js` | 首页推荐区可切换「聚合」（跨源合并）/ 单个片源 / 回退到上游原有的豆瓣、热榜三态 |
 | standalone 部署补丁 | `deploy/standalone/*` | 用上游预构建包（standalone）部署时，源码改动不会包含在内，用这些脚本给编译产物打补丁：免密、宽屏、导航入口、增强脚本 |
-| 本机部署辅助 | `deploy/libretv.env.example`、`deploy/migration/*` | 运行配置示例（预置 7 个源 + 精选直播 + 缓存开关）；`deploy/migration/` 是把一台 Mac 上已配好的实例整体迁移到另一台 Mac 的安装脚本与启动器，属个人用途，不保证跨平台通用 |
+| 本机部署辅助 | `deploy/libretv.env.example`、`deploy/migration/*`、`deploy/start.sh`、`deploy/com.libretv.server.plist` | 运行配置示例（预置 7 个源 + 精选直播 + 缓存开关）；启动脚本与 launchd plist 模板（把服务托管成开机自启、崩溃自动拉起）；`deploy/migration/` 是把一台 Mac 上已配好的实例整体迁移到另一台 Mac 的安装脚本与启动器，属个人用途，不保证跨平台通用 |
 
 ---
 
 ## 完整改动清单
 
-规模：相对上游 `v2.24.3`（`f1e98e9`）共 **51 个文件、约 8280 行新增**。可用 `git diff --stat f1e98e9..HEAD` 复核。
+规模：相对上游 `v2.24.3`（`f1e98e9`）共 **129 个文件、+28431 / -2780 行**（`git diff --stat f1e98e9..HEAD | tail -1` 可复核）。
+
+> ⚠️ 这个数字**包含文档、架构图与测试**，不是纯产品代码量。想只看代码口径，用 `git diff --stat f1e98e9..HEAD -- . ':(exclude)docs/*' ':(exclude)architecture.html' | tail -1` → **119 个文件、+21295 / -2780 行**（再排除 `*.md` 是 117 个文件、+20522 / -2624 行）。`docs/` 下的分析与评审报告、`architecture.html`、`README.md` 的体量都不小，引用总量时请说明口径，别让读者以为是产品代码。
 
 ### 新增文件
 
@@ -226,39 +268,55 @@
 | `public/live-curated.m3u` | 精选直播源（**不随仓库分发**，由 `tools/refresh-live.py` 探活生成） |
 | `tools/refresh-live.py` | 直播源批量探活工具 |
 | `tools/refresh-bl.py` | 榜单目录刷新工具 |
+| `src/lib/process-info.ts` | 进程启动时刻 / 运行时长（挂在 `globalThis`，跨路由 bundle 一致；启动时由 `src/instrumentation.ts` 预置，保证是真正的进程启动时刻而非首次查询时刻），供 `/api/status` 的 `startedAt` / `uptimeSeconds` 使用 |
+| `deploy/start.sh` | 启动脚本模板（读 `.env` → 单实例保护 → `exec node server.js`），部署时复制到程序目录根下 |
+| `deploy/com.libretv.server.plist` | launchd 用户代理模板（`RunAtLoad` + `KeepAlive`，日志写 `logs/libretv.{out,err}.log`），`__APP_DIR__` 占位符替换后放到 `~/Library/LaunchAgents/` |
 
 ### 修改的上游文件
 
-| 文件 | 改动 | 行数 |
+| 文件 | 改动 | 行数（`git diff --numstat`） |
 | --- | --- | --- |
-| `src/lib/proxy-handlers.ts` | 代理层接入服务端分片缓存（命中直返、未命中边下发边攒、singleflight）、m3u8 触发预取、TVBox 口令放行 | +162 |
-| `src/lib/hls-loader.ts` | cache-first loader，命中本地缓存直接合成响应（用真实 costMs 合成 stats 防 ABR 误判） | +190 |
-| `src/lib/video-prefetcher.ts` | 在途分片去重、缺片插队并中止一个在途任务、卡顿让出带宽 | +147 |
-| `src/lib/ssrf.ts` | 新增 `createSSRFAgent` 连接池（strict / allowPrivate / proxy 三池隔离），保留逐跳 SSRF 校验 | +67 |
-| `src/components/player-shell.tsx` | 直连 ↔ 代理链路切换 | +46 |
-| `src/app/watch/page.tsx` | 点播 m3u8 默认包装为本站代理；「回到发现页」入口 | +34 |
-| `src/lib/m3u8.ts` | 新增 `shouldProxyVodUrl` / `toServerProxyUrl` / `unwrapServerProxyUrl` | +29 |
-| `src/app/globals.css` | 宽屏自适应 | +26 |
-| `src/components/source-manager.tsx` | 缓存下载并发设置 | +25 |
-| `src/lib/video-cache.ts` | 缓存并发数可配（默认 6、上限 6） | +22 |
-| `src/app/api/status/route.ts` | `serverCache` / `serverWarm` / `tvboxApi` 字段 | +18 |
-| `src/components/header.tsx` | 顶栏与手机菜单新增「点播」入口（指向 `/discover.html`） | +15 |
-| `src/lib/auth.ts` | `DISABLE_AUTH=1` 免密开关 | +11 |
-| `src/app/layout.tsx` | `<head>` 加载 `/ltv-extra.js` | +2 |
+| `src/lib/proxy-handlers.ts` | 代理层接入服务端缓存（命中直返、未命中边下发边攒、singleflight）、无进展看门狗、`Cache-Control` 分档、m3u8 触发预取、TVBox 口令放行 | +432 / -27 |
+| `src/lib/hls-loader.ts` | cache-first loader，命中本地缓存直接合成响应（用真实 costMs 合成 stats 防 ABR 误判） | +174 / -16 |
+| `src/lib/video-prefetcher.ts` | 在途分片去重、缺片插队并中止一个在途任务、卡顿让出带宽 | +135 / -12 |
+| `src/app/watch/page.tsx` | 点播 m3u8 默认包装为本站代理；「回到发现页」入口 | +138 / -5 |
+| `src/components/player-shell.tsx` | 直连 ↔ 代理链路切换 | +91 / -20 |
+| `src/lib/ssrf.ts` | 新增 `createSSRFAgent` 连接池（strict / allowPrivate / proxy 三池隔离），保留逐跳 SSRF 校验 | +75 / -9 |
+| `src/app/api/status/route.ts` | `serverCache`（含图片桶）/ `serverWarm` / `discoverWarm` / `startedAt` / `uptimeSeconds` / `tvboxApi` 字段，未授权时收敛 | +58 / -7 |
+| `src/lib/m3u8.ts` | 新增 `shouldProxyVodUrl` / `toServerProxyUrl` / `unwrapServerProxyUrl` | +29 / -0 |
+| `src/app/globals.css` | 宽屏自适应 | +26 / -0 |
+| `src/components/source-manager.tsx` | 缓存下载并发设置 | +24 / -1 |
+| `src/lib/video-cache.ts` | 缓存并发数可配（默认 6、上限 6） | +22 / -0 |
+| `src/components/header.tsx` | 顶栏与手机菜单新增「点播」入口（指向 `/discover.html`） | +15 / -0 |
+| `src/lib/auth.ts` | `DISABLE_AUTH=1` 免密开关 | +10 / -1 |
+| `src/app/layout.tsx` | `<head>` 加载 `/ltv-extra.js` | +2 / -0 |
 
 ### 新增 / 修改的测试
 
+当前规模：**1024 个用例 / 73 个测试文件**（`npx vitest run` 可复核；含 `src/**` 下全部 `*.test.ts`）。
+
 | 文件 | 说明 |
 | --- | --- |
-| `src/lib/segment-cache.test.ts` | 新增：缓存读写、TTL、LRU 淘汰 |
-| `src/lib/segment-warmer.test.ts` | 新增：播放列表解析、会话窗口推进 |
-| `src/lib/aggregate.test.ts` | 新增：同名合并、分类映射 |
-| `src/app/api/tvbox/cms/route.test.ts` | 新增：`ac=list` / `ac=class` / `wd=` / `ac=detail&ids=` 各分支 |
-| `src/lib/video-prefetcher.test.ts`、`src/lib/m3u8.test.ts` | 扩充：在途去重、代理地址包装与还原 |
+| `src/lib/segment-cache.test.ts` | 缓存读写、TTL、LRU 淘汰、两桶隔离 |
+| `src/lib/segment-warmer.test.ts` | 播放列表解析、会话窗口推进 |
+| `src/lib/aggregate.test.ts` | 同名合并、分类映射、软死线部分结果 |
+| `src/app/api/tvbox/cms/route.test.ts` | `ac=list` / `ac=class` / `wd=` / `ac=detail&ids=` 各分支（含「带 `ac` 不带 `ids` 按列表处理」） |
+| `src/app/api/discover/list/route.partial.test.ts` | 部分结果响应头 `X-Cache-Partial: 1` 与 `partial` 字段 |
+| `src/lib/proxy-handlers.test.ts`、`src/lib/qa-proxy-adversarial.test.ts` | 代理流式与溢出边界（32MB tee 上限、content-length 谎报）、超时看门狗（慢而持续吐字节不被切断 / 静默悬挂必须中止）、写流错误 |
+| `src/lib/fetch-utils.test.ts` | 无进展看门狗语义（`REQUEST_TIMEOUT` 不再掐断慢而健康的下载） |
+| `src/lib/qa-discover-gen.test.ts` | 发现页缓存代次令牌（源集合变更即失效，旧代次结果不得回填） |
+| `src/lib/qa-aggregate-deadline.test.ts`、`src/lib/qa-aggregate-partial.test.ts` | 软死线到点返回已收集结果、partial TTL ≤ 20 秒、不覆盖完整缓存 |
+| `src/lib/host-gate.test.ts`、`src/lib/qa-host-gate-adversarial.test.ts` | host 闸门跨实例（多 bundle 共享同一份配额） |
+| `src/lib/qa-segment-cache-adversarial.test.ts` | 缓存上限压测（超限即淘汰到位、并发扫描互斥、写流错误不产生半截文件） |
+| `src/lib/qa-warm-sessions.test.ts` | 预取会话软顶 4 / 硬顶 8 的淘汰策略 |
+| `src/lib/process-info.test.ts` | 进程启动时刻 / 运行时长：ISO 格式、幂等（连续调用同值）、跨 bundle 一致、非法槽位重新初始化、非负整数、随时递增、时钟回拨不返回负数 |
+| `src/lib/video-prefetcher.test.ts`、`src/lib/m3u8.test.ts` | 在途去重、代理地址包装与还原 |
 
 ---
 
 ## 快速开始
+
+> **电视端（Android TV / 盒子）**：本仓库只提供服务端的 TVBox 兼容接口，不含客户端。装什么客户端、配置地址怎么填、`t` 参数的坑，见上文 [TVBox 客户端（Android 电视 / 盒子）](#tvbox-客户端android-电视--盒子)。
 
 ### Docker（推荐）
 
@@ -275,7 +333,7 @@ docker compose up -d --build
 
 `docker-compose.yml` 里含完整注释版本。默认监听 8080。
 
-> **缓存目录**：镜像在运行阶段已创建并授权 `/app/.cache`（属主 `nextjs`），默认即可写入 `/app/.cache/segments`，无需额外配置。若希望缓存**在容器重建后仍然保留**，可选挂卷：`-v libretv-cache:/app/.cache`。挂卷后目录属主由卷初始化决定，若出现不可写，用 `SERVER_CACHE_DIR` 指到可写路径或调整卷目录属主。不挂卷时容器重建即清空缓存（功能不受影响，只是首播要重新回源）。
+> **缓存目录**：镜像在运行阶段已创建并授权 `/app/.cache`（属主 `nextjs`），默认即可写入 `/app/.cache/segments`（媒体分片）与 `/app/.cache/images`（封面图），无需额外配置。若希望缓存**在容器重建后仍然保留**，可选挂卷：`-v libretv-cache:/app/.cache`。挂卷后目录属主由卷初始化决定，若出现不可写，用 `SERVER_CACHE_DIR` / `SERVER_IMAGE_CACHE_DIR` 指到可写路径或调整卷目录属主。不挂卷时容器重建即清空缓存（功能不受影响，只是首播要重新回源）。
 
 ### Docker Compose（自定义）
 
@@ -294,7 +352,8 @@ services:
       # - SERVER_CACHE_DIR=/app/.cache/segments   # 一般无需设置，镜像已建好并授权 .cache
       # - DISABLE_AUTH=1               # 仅可信局域网：关闭登录验证
       # - SERVER_CACHE=1               # 服务端分片缓存（默认开）
-      # - SERVER_CACHE_MAX_BYTES=4294967296   # 4GB
+      # - SERVER_CACHE_MAX_BYTES=4294967296   # 4GB（分片桶）
+      # - SERVER_IMAGE_CACHE_MAX_BYTES=536870912   # 512MB（封面图桶，默认开）
       # - SERVER_PREFETCH=1            # 服务端并发预取（默认开）
       # - TVBOX_TOKEN=your-token       # TVBox 口令；不设则用 PASSWORD
       # - DEFAULT_SOURCES=[{"name":"示例源","url":"https://example.com/api.php/provide/vod"}]
@@ -333,7 +392,7 @@ PASSWORD=your-password PORT=8080 node server.js
 >
 > `live-curated.m3u`（精选直播列表）不随仓库分发，部署后运行 `python3 tools/refresh-live.py` 自行探活生成。
 >
-> ⚠️ 用预构建包部署时，`/api/tvbox/*`、`/api/status` 的缓存字段、服务端缓存与预取这些**服务端新路由 / 新逻辑不在包里**，只能通过源码构建获得。
+> ⚠️ 用预构建包部署时，`/api/tvbox/*`、`/api/status` 的缓存字段、服务端缓存与预取这些**服务端新路由 / 新逻辑不在包里**，只能通过源码构建获得。**因此推荐用源码构建（`npm run build`）**——服务端缓存、TVBox 聚合接口、发现页都依赖本仓库的服务端代码，预构建包只能给你一个「上游 + 一点 UI 补丁」的版本。
 
 ### 手动运行（源码）
 
@@ -352,15 +411,26 @@ PASSWORD=your-password npm start     # 监听 8080
 
 ### 本分支新增的环境变量
 
-以下 12 项已列在仓库根目录的 [`.env.example`](./.env.example) 末尾（一节「本版本新增」，全部为注释状态，注释里的值即默认值，取消注释即可覆盖），键名与默认值与下表一一对应；本机部署的精简示例见 [`deploy/libretv.env.example`](./deploy/libretv.env.example)。
+以下两张表共 **40 项**环境变量，其中 **39 项**的键名与默认值都能在仓库根目录的 [`.env.example`](./.env.example) 里找到对应条目（缓存、预取、预热、搜索、安全等小节；全部为注释状态，注释里的值即默认值，取消注释即可覆盖）；剩下那项是 `DEFAULT_SOURCES`——它是长 JSON 数组，`.env.example` 只在注释里说明用法、没给示例行，见下方「源配置与分类」表。`.env.example` 里其余的变量是上游原有的（`DEBUG`、`LIBRETV_IMAGE` 等），见下方「上游环境变量」表。本机部署的精简示例见 [`deploy/libretv.env.example`](./deploy/libretv.env.example)。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DISABLE_AUTH` | 未设置 | 设为 `1` 关闭登录验证，打开即用。**仅限个人设备 / 可信局域网，对公网提供服务时不要开** |
 | `SERVER_CACHE` | `1` | 服务端分片缓存开关，`0` 关闭。关闭后 `/api/proxy` 分片一律回源，`X-Cache` 不再出现 |
 | `SERVER_CACHE_DIR` | `./.cache/segments` | 缓存目录（相对 `process.cwd()`）。Docker 部署要持久化请挂卷并指向挂载点 |
-| `SERVER_CACHE_MAX_BYTES` | `4294967296`（4GB） | 缓存容量上限，超出后按最近最少使用淘汰。非数字或非法值回落到默认 |
+| `SERVER_CACHE_MAX_BYTES` | `4294967296`（4GB） | **分片桶**容量上限，超出后按最近最少使用淘汰到上限的 90%。非数字或非法值回落到默认。注意区分：`deploy/libretv.env.example`（本机示例配置）与线上 `.env` 里写的是 `5368709120`（5GB），那是**部署选择**，代码默认仍是 4GB |
 | `SERVER_CACHE_TTL_MS` | `259200000`（72h） | 条目有效期；`0` 表示永不过期。写入时刻记在旁路 `.meta`，与 mtime 分离 |
+| `SERVER_IMAGE_CACHE` | `1` | **封面图桶**开关，`0` 关闭（`SERVER_CACHE=0` 时一并关闭） |
+| `SERVER_IMAGE_CACHE_DIR` | `./.cache/images` | 图片缓存目录（相对 `process.cwd()`），与分片目录互不影响 |
+| `SERVER_IMAGE_CACHE_MAX_BYTES` | `536870912`（512MB） | 图片桶容量上限，超限只在图片桶内淘汰，不会挤掉媒体分片 |
+| `SERVER_IMAGE_CACHE_TTL_MS` | `86400000`（24h） | 图片桶条目有效期；`0` 表示永不过期 |
+| `SERVER_IMAGE_MAX_ENTRY_BYTES` | `1048576`（1MB） | 单张图片上限，超过则不入缓存、直接透传 |
+| `SERVER_CACHE_KEY_STRIP` | 内置签名参数表 | 生成缓存 key 时剥离的一次性签名参数（正则源码，不区分大小写）。默认表含 `expires`/`auth_key`/`sign`/`token`/`wsSecret` 等；不剥离会让带签名的同一分片永远 MISS。配错正则不会让缓存整体失效（回落内置表） |
+| `SERVER_SEGMENT_IDLE_TIMEOUT_MS` | `30000`（毫秒） | 分片下载的**「无进展」超时**（不是整条下载的总时长）：只要还在持续吐数据就不断续期，只有连续这么久一个字节都没收到才中止。取值 5000~300000，超范围回落默认 |
+| `SEARCH_CONCURRENCY` | `8` | 搜索的源级并发上限。取值 1~50，超范围回落默认。原来 50 源全并发（每源再并行 5 页 = 最多 250 个同时出网）会把同一采集站的镜像域瞬时打满 → 触发限流 → 全部超时 |
+| `FETCH_CACHE_MAX_ENTRIES` | `1000` | 搜索 / 详情 / 画质 / 采集站 class 列表共用的进程内缓存条目上限（LRU 逐出，不再整体清空）。须为正整数，非法值回落默认 |
+| `ANON_IMAGE_HOSTS` | `doubanio.viki.moe` | 未登录即可代理的图片域（逗号分隔，精确后缀匹配）。默认放行第三方豆瓣图片镜像以保证热榜封面可用；设成**空字符串**即关闭该额外放行，缩小匿名可代理范围 |
+| `SSRF_DNS_FAIL_OPEN` | `0` | 配置了出网代理（`HTTPS_PROXY`）时连接层校验失效、只剩应用层 DNS 校验；DNS 解析失败默认**拒绝**（fail-closed）。设为 `1` 放宽（仅当代理侧 DNS 与本地不一致时才需要） |
 | `SERVER_PREFETCH` | `1` | 服务端并发预取开关，`0` 关闭 |
 | `SERVER_PREFETCH_CONCURRENCY` | `6` | 同时下载的分片数，取值 1~12。默认保持 6，避免多会话叠加把采集站打爆 |
 | `SERVER_PREFETCH_AHEAD` | `100` | 从播放位置往后预取的片数上限，取值 5~5000 |
@@ -384,10 +454,12 @@ PASSWORD=your-password npm start     # 监听 8080
 | `DISCOVER_WARM_ENABLED` | `1` | 分类内容后台定时预热开关；`0` 关闭（`/api/status` 的 `discoverWarm.enabled` 同步为 false） |
 | `DISCOVER_WARM_INTERVAL` | `1800`（秒） | 预热间隔，clamp 300~86400。启动后延迟 `DISCOVER_WARM_DELAY` 秒开始首轮 |
 | `DISCOVER_WARM_TTL` | `1800`（秒） | 预热写入的缓存 TTL，clamp 60~3600，建议 ≥ 间隔；普通请求仍用 `DISCOVER_CACHE_TTL` |
-| `DISCOVER_WARM_PAGES` | `2` | 每个分类预热前几页，clamp 1~5 |
+| `DISCOVER_WARM_PAGES` | `1` | 每个分类预热前几页，clamp 1~5。默认 1：2 页 ≈ 420 请求/轮，会和用户请求抢带宽，而首页第一屏只需 1 页 |
 | `DISCOVER_WARM_CONCURRENCY` | `2` | 同时预热的分类数，clamp 1~4；分类内串行翻页，避免触发上游限流 |
-| `DISCOVER_WARM_CATEGORIES` | 空 | 逗号分隔的分类 id 白名单（一级或叶子）；空 = 全部 9 个一级分类 |
+| `DISCOVER_WARM_CATEGORIES` | 空 | 逗号分隔的分类 id 白名单（一级或叶子）；空 = 9 个一级 + 最新（共 10 个） |
 | `DISCOVER_WARM_DELAY` | `10`（秒） | 启动后延迟多少秒开始首轮预热，clamp 0~300，避免与启动抢资源 |
+| `DISCOVER_WARM_YIELD_MS` | `60000`（毫秒） | 最近这么久内有用户请求就跳过本轮预热（让带宽给用户路径）。取值 0~600000，超范围回落默认；`0` = 不让路 |
+| `AGGREGATE_SOFT_DEADLINE_MS` | `4000`（毫秒） | 聚合列表的**软死线**：到点就把已收集到的结果先返回（未完成的源继续在后台跑、下次命中缓存）。取值 0~30000，超范围回落默认；`0` = 关闭软死线，退回等全部源。发现页与 TVBox 共用这条链路，到点返回的部分结果会带 `X-Cache-Partial: 1`（TTL ≤ 20 秒） |
 
 > 客户端侧的「缓存下载并发」（2~6 路，默认 6）保存在浏览器设置里，不是环境变量，路径为「设置 → 偏好设置 → 播放与过滤」。
 
@@ -398,7 +470,7 @@ PASSWORD=your-password npm start     # 监听 8080
 | `PASSWORD` | 是 | 访问密码；未设置时站点会提示管理员配置（`DISABLE_AUTH=1` 时不需要） |
 | `PROXY_SECRET` | 否 | 会话/代理签名密钥；不设置时从 PASSWORD 派生（多实例部署建议显式设置） |
 | `DEFAULT_SOURCES` | 否 | 预置采集站（JSON 数组），用户端自动出现且默认勾选 |
-| `REQUEST_TIMEOUT` | 否 | 代理上游请求超时（毫秒），默认 8000。首包慢的视频 CDN 偏短，容易截断分片，可按需调大到 30000 |
+| `REQUEST_TIMEOUT` | 否 | 代理上游的**两段等待上限**（毫秒），默认 8000：① 等响应头；② 响应体「无进展」（连续这么久一个字节都没收到）。**不是整条响应的总时长**——慢而持续吐字节的源（限速分片、大文件拖动）会完整下载完，0 字节悬挂仍会被切断。首包慢的采集站可调大（如 30000） |
 | `MAX_RETRIES` | 否 | 代理请求重试次数，默认 1 |
 | `SEARCH_MAX_PAGES` | 否 | 每个搜索源最多抓取的页数（1-50，默认 5） |
 | `SEARCH_SOURCE_TIMEOUT_MS` | 否 | 单个搜索源的总死线（毫秒，3s-60s，默认 10000） |
@@ -412,6 +484,8 @@ PASSWORD=your-password npm start     # 监听 8080
 | `LIVE_ALLOW_PRIVATE` | 否 | 设为 `1` 时允许直播流代理访问内网/保留地址（自建 IPTV 场景），默认关闭以维持 SSRF 防护 |
 | `HTTPS_PROXY` / `HTTP_PROXY` | 否 | 出网代理地址。**系统代理设置不会被 Node 继承，必须显式配置**；走代理时连接层的 SSRF / DNS Rebinding 校验不再生效，请只配置可信代理 |
 | `NO_PROXY` / `no_proxy` | 否 | 例外列表（逗号分隔），命中的目标直连不走代理。建议把视频 CDN 域名加进来 |
+| `DEBUG` | 否 | 上游 `.env.example` 里遗留的开关，**本仓库代码未读取**（设 `true` / `false` 都没有任何效果），保留只为与上游 `.env` 兼容 |
+| `LIBRETV_IMAGE` | 否 | 仅 `docker-compose.yml` 使用（`image: ${LIBRETV_IMAGE:-ghcr.io/librespark/libretv:latest}`）。⚠️ 该镜像 tag 指向**上游**镜像，不含本分支改动；要跑本分支请用 `docker compose up -d --build` 从源码构建 |
 
 ---
 
@@ -425,9 +499,12 @@ PASSWORD=your-password npm start     # 监听 8080
 
 ### 缓存相关的可见行为（本分支）
 
-- 播放页开始播放后，服务端会按 6 路并发预取后续分片，磁盘占用会随观看增长（默认上限 4GB，LRU 淘汰）。
-- `curl -I "http://<host>:8080/api/proxy?url=<分片地址>"` 看 `X-Cache` 判断是否命中；`/api/status` 的 `serverCache.bytes` / `files` 看用量，`serverWarm` 看预取会话。
-- 想清空服务端缓存：删掉缓存目录内容即可（或重启并清空 `SERVER_CACHE_DIR`）。客户端缓存仍在「设置 → 源管理 → 缓存」里单独清空。
+- 播放页开始播放后，服务端会按 6 路并发预取后续分片，磁盘占用会随观看增长（**分片桶**默认上限 4GB / TTL 72h；**图片桶**默认 512MB / TTL 24h，各自 LRU 淘汰，互不挤占）。
+- `curl -I "http://<host>:8080/api/proxy?url=<分片地址>"` 看 `X-Cache` 判断分片是否命中，`X-Image-Cache` 判断封面图是否命中；`/api/status` 的 `serverCache.bytes` / `files`（及 `serverCache.images.*`）看用量，`serverWarm` 看预取会话，`startedAt` / `uptimeSeconds` 看进程是否刚被重启过（**启动时刻在进程起来的那一刻就记下**，不是首次查询时刻——所以「放了半天没人访问、一查就是 0 秒」不会发生）。
+- 想清空服务端缓存：删掉缓存目录内容即可（分片 `.cache/segments`、图片 `.cache/images`，或按 `SERVER_CACHE_DIR` / `SERVER_IMAGE_CACHE_DIR` 找）。客户端缓存仍在「设置 → 源管理 → 缓存」里单独清空。
+- 一次请求要不要进缓存：媒体分片与封面图按扩展名判定；**带 `Range` 的请求（拖动）不入缓存**，直接回源。
+- 聚合列表（`/api/discover/list`、`/api/tvbox/cms`）在软死线到点时返回**部分结果**：响应头带 `X-Cache-Partial: 1`，TTL ≤ 20 秒、不覆盖已有的完整缓存；预热把它计为失败（`/api/status` 的 `discoverWarm.lastFailed`）。看到这个头说明「这次没等最慢的源」，刷新一次通常会补齐。
+- 缓存超限时的表现：写入完成后会**等淘汰落地**才继续，不会出现「已经超限但还没开始删」的窗口；`/api/status` 报的用量与淘汰判定同源。
 
 ---
 
@@ -513,7 +590,7 @@ npm run typecheck
 npm run lint
 ```
 
-本分支新增的测试覆盖：服务端分片缓存的读写 / TTL / LRU、预取会话窗口、跨源同名合并与分类映射、TVBox 聚合接口的四个分支（`ac=list` / `ac=class` / `wd=` / `ac=detail&ids=`）。
+本分支新增的测试覆盖：服务端分片 / 图片两桶缓存的读写与淘汰、预取会话窗口与软硬顶、跨源同名合并与分类映射、TVBox 聚合接口各分支、代理流式与溢出边界、超时看门狗、发现页代次令牌、partial TTL、host 闸门跨实例。完整清单见上文「新增 / 修改的测试」。
 
 > 上游的「发布新版本」流程（`npm version` + GitHub Actions 自动构建并推送 `ghcr.io/librespark/libretv`）是**针对上游仓库**配置的，本仓库不发布自己的镜像；自托管请按上面的「Docker（推荐）」用 `docker compose up -d --build` 从源码构建。版本号仍以 `package.json` 为单一来源，部署后可用 `/api/status` 的 `version` 字段核对。
 
@@ -528,6 +605,34 @@ python3 tools/refresh-bl.py     # 重新生成 public/bl-catalog.json
 
 ---
 
+## 故障与恢复（服务没反应 / 反复重启）
+
+本机部署由 macOS `launchd` 用户代理托管（`com.libretv.server`，`RunAtLoad` + `KeepAlive`），日志写到程序目录的 `logs/libretv.out.log` 与 `logs/libretv.err.log`。下面这套表是踩过的坑的处置手册：
+
+| 症状 | 判定命令 | 处置 |
+| --- | --- | --- |
+| 服务起不来，`launchctl` 报 `Bootstrap failed: 5: Input/output error` / `launchctl print` 报 `EIO` | `launchctl print "gui/$(id -u)/com.libretv.server"` | **launchd 用户域已损坏**（不是 plist 的问题，最小 plist 也复现）→ **重启机器**；重启后 plist 会自动加载，服务随之恢复托管 |
+| `state = running` 但页面打不开 | `launchctl print "gui/$(id -u)/com.libretv.server" \| grep -E 'state\|pid\|last exit'`，再看 `tail -50 ~/Applications/LibreTV/logs/libretv.err.log` | 看 err 日志尾部；多数是上游/代理/端口问题 |
+| `last exit code` 非 0 且反复重启 | `launchctl print "gui/$(id -u)/com.libretv.server" \| grep 'last exit code'`，再看 `tail -50 ~/Applications/LibreTV/logs/libretv.err.log` | 反复重启说明进程起来就退出，多半是**配置或端口**问题（`.env` 写错、端口被别的程序占了）；err 日志里会写明原因（例如单实例保护会打印「启动中止：端口 8080 已被占用」） |
+| 想手动重启 | `launchctl kickstart -k "gui/$(id -u)/com.libretv.server"` | `-k` 会先杀掉旧进程再拉起；**不要**再用 `./start.sh` 手动拉一个，会和 launchd 那个抢端口（`start.sh` 已内置单实例保护，会拒绝启动并退出 1） |
+| 确认是否发生过重启 | `curl -s localhost:8080/api/status \| python3 -m json.tool \| grep -E 'startedAt\|uptimeSeconds'` | `uptimeSeconds` 很小而你没重启过 → 说明它被自动拉起过（启动时刻在进程起来的那一刻就记下，不受首次访问时间影响）；两个字段仅在授权时返回 |
+| 部署脚本说「降级：launchd 未能接管」 | 见 `scripts/deploy-local.sh` 的输出 | 说明 `bootstrap` 也失败了（域损坏）→ 服务已用 `nohup` 拉起，**不会**随登录自启、**不会**被自动拉起、可能随会话结束被回收；日志仍写同一对文件。根本处置仍是重启机器 |
+
+**首次安装 / 换台机器重装**（模板都在仓库 `deploy/` 下）：
+
+```bash
+cp deploy/start.sh ~/Applications/LibreTV/start.sh && chmod +x ~/Applications/LibreTV/start.sh
+sed "s|__APP_DIR__|$HOME/Applications/LibreTV|g" deploy/com.libretv.server.plist \
+  > ~/Library/LaunchAgents/com.libretv.server.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.libretv.server.plist
+```
+
+- `deploy/start.sh` 是启动脚本模板：读同目录 `.env` → 单实例保护（`PORT` 缺省 8080，端口被占用则打印带时间戳的日志并 `exit 1`）→ `exec node server.js`；
+- `deploy/com.libretv.server.plist` 里的 `__APP_DIR__` 必须替换成实际程序目录再放到 `~/Library/LaunchAgents/`（用上面的 `sed` 即可）；
+- 用 `scripts/deploy-local.sh` 部署时它会自动处理「停服务 → 换产物 → 重启」：标签已加载就走 `kickstart`，未加载就 `bootstrap`，两者都失败才回退 `nohup`（并告警）。
+
+---
+
 ## 已知限制 / 注意事项
 
 1. **TVBox 的 `t` 参数双用（口令 vs 分类）**：苹果 CMS 用 `t` 表示分类 ID，本分支的口令鉴权也用 `t`。此前配置地址写成 `...cms?t=<口令>` 时，TVBox 追加的 `t=<分类>` 会被口令遮住，**分类筛选静默失效**。现已修复：服务端取全部 `t` 值，剔掉与当前口令相同的那一个，剩下的才是分类（`pickCategoryId`）。带口令与不带口令两种形态都能正常按分类浏览。
@@ -538,12 +643,12 @@ python3 tools/refresh-bl.py     # 重新生成 public/bl-catalog.json
 6. **删除源会让该源的历史收藏失效**：`vod_id` 里编着源 key，源被删后对应线路无法解析（前端已安全跳过、不会崩）。弹窗里有二次确认文案。
 7. **多副本部署的源配置并发**：按单进程假设实现（现有部署形态）。原子 rename 保证不会写坏文件，但多副本共享同一卷时「读-改-写」可能丢更新。
 8. **缓存只省重复回源**：首次播放仍需等采集站；片源速度随时段波动，实测数字会起伏。带 `Range` 的请求（拖动）不入缓存。
-9. **缓存占磁盘**：默认上限 4GB、TTL 72 小时，按 LRU 淘汰；容器部署要持久化需挂卷，否则重建即清空。
-10. **缓存与预取状态在进程内存**：多实例部署不共享，`serverWarm` 只反映当前实例；预取会话上限 4 个。
+9. **缓存占磁盘**：分片桶默认上限 4GB / TTL 72 小时、图片桶默认 512MB / TTL 24 小时，各自按 LRU 淘汰；容器部署要持久化需挂卷，否则重建即清空。
+10. **缓存与预取状态在进程内存**：多实例部署不共享，`serverWarm` 只反映当前实例；预取会话软顶 4（只淘汰闲置会话）、硬顶 8（无条件淘汰最久没活动的）。
 11. **预取会消耗上游带宽**：默认向后 100 片、6 路并发。采集站有限流时把 `SERVER_PREFETCH_CONCURRENCY` 调低或 `SERVER_PREFETCH=0`。
 12. **`public/tvbox.json` 里的地址是示例值**：模板里写的是 `192.168.1.100` 与 `your-mac.local`，**部署时必须改成你的实际局域网 IP / 主机名**，否则电视端连不上；也可以直接用 `/api/status` 的 `tvboxApi`。
 13. **`NEXT_PUBLIC_SERVER_MEDIA_PROXY` 需要重新构建**：它是编译期内联到浏览器包里的，改运行时环境变量无效。
-14. **standalone 预构建包不含服务端新路由**：`/api/tvbox/*`、`/api/sources`、`/api/categories`、`/api/discover/list`、`/api/status` 新增字段、服务端缓存与预取都只能通过源码构建获得；`deploy/standalone/*` 只补 UI 与免密。
+14. **standalone 预构建包不含服务端新路由**：`/api/tvbox/*`、`/api/sources`、`/api/categories`、`/api/discover/list`、`/api/status` 新增字段、服务端缓存与预取都只能通过源码构建获得；`deploy/standalone/*` 只补 UI 与免密。**要完整功能请用源码构建（`npm run build`）**。
 15. **`DISABLE_AUTH=1` 与公网**：开启后所有接口无鉴权，切勿对公网暴露。
 
 ---
@@ -584,7 +689,7 @@ bash scripts/sync-upstream.sh --push      # 合并成功后自动推送到 origi
 | --- | --- | --- |
 | 点播源 / 密码 / 缓存参数（`.env`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
 | 精选直播列表（`live-curated.m3u`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
-| 分片缓存（`.cache/segments`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
+| 分片缓存 / 图片缓存（`.cache/segments`、`.cache/images`） | 本机部署目录，已在 `.gitignore` | ❌ 不影响 |
 | TVBox 配置（`public/tvbox.json`） | 仓库里是**模板**（示例 IP），本机是实际 IP | ⚠️ 同步不会改它（上游没有此文件）；但**重新部署时**要保留本地版本 |
 | 发现页 / 榜单目录 / 增强脚本 | 仓库（本分支新增，上游没有） | ❌ 不会冲突 |
 

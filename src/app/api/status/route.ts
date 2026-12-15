@@ -8,6 +8,7 @@ import { getEnvImageMode } from '@/lib/env-image-mode';
 import { getServerCacheStats } from '@/lib/segment-cache';
 import { getWarmStats } from '@/lib/segment-warmer';
 import { getWarmSchedulerStats } from '@/lib/warm-discover';
+import { getProcessStartedAt, getProcessUptimeSeconds } from '@/lib/process-info';
 
 export const runtime = 'nodejs';
 
@@ -76,6 +77,16 @@ export async function GET(req: Request) {
     serverWarm: authorized ? getWarmStats() : null,
     // 分类内容定时预热状态（上次预热时间/耗时/成功失败数/下次执行时间）
     discoverWarm: authorized ? getWarmSchedulerStats() : null,
+    /**
+     * 进程启动时刻与运行时长：用来判断「服务是不是刚被重启过」。
+     *
+     * 与 `serverWarm` / `discoverWarm` 同口径，**仅授权时返回**：
+     * 未授权访客不需要知道这台机器什么时候重启过（那属于运维信息，
+     * 结合响应时间可以推断出实例的维护窗口）。
+     * 值来自 `src/lib/process-info.ts` 的 globalThis 共享槽位，跨路由 bundle 一致。
+     */
+    startedAt: authorized ? getProcessStartedAt() : null,
+    uptimeSeconds: authorized ? getProcessUptimeSeconds() : null,
     // TVBox 聚合接口地址（电视端只需在配置里加这一条）
     tvboxApi: authorized ? `${clientOrigin(req)}/api/tvbox/cms` : null,
   });

@@ -352,8 +352,13 @@ describe('aggregateList · 软死线部分结果', () => {
     vi.unstubAllGlobals();
   });
 
-  /** 快源立刻返回，慢源永不返回 */
-  function installDeadlineMock(): void {
+  /**
+   * 快源立刻返回；慢源在 `slowMs` 后返回。
+   *
+   * `slowMs` 不传（默认）时慢源**永不 resolve**，用于「所有源都及时完成」那条用例
+   * ——那里慢源不参与，行为等价。
+   */
+  function installDeadlineMock(slowMs?: number): void {
     const json = (body: unknown) =>
       new Response(JSON.stringify(body), {
         status: 200,
@@ -364,8 +369,14 @@ describe('aggregateList · 软死线部分结果', () => {
       vi.fn((input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('dl-slow')) {
-          // 模拟 10s 级慢源：软死线到点时仍未完成（信号中止这里不模拟，结果本来就没人读）
-          return new Promise<Response>(() => {});
+          // 软死线到点时仍未完成；信号中止这里不模拟，结果本来就没人读
+          if (slowMs === undefined) return new Promise<Response>(() => {});
+          return new Promise<Response>((resolve) => {
+            setTimeout(
+              () => resolve(json({ code: 1, pagecount: 1, list: [] })),
+              slowMs
+            );
+          });
         }
         if (url.includes('ac=list')) {
           return Promise.resolve(
@@ -400,8 +411,24 @@ describe('aggregateList · 软死线部分结果', () => {
   }
 
   it('软死线到点且源慢 → partial === true', async () => {
-    process.env.AGGREGATE_SOFT_DEADLINE_MS = '150';
-    installDeadlineMock();
+    // 软死线不能贴着「快源跑完」的时间设，否则这条用例会因为宿主机抖动而假失败。
+    //
+    // 为什么是 1000ms 而不是 150ms：快源虽然是 mock（纯 promise），但在 72 个测试文件
+    // 并跑时实测要 44~149ms 才能攒够 MIN_EARLY_ITEMS=12 条——原来的 150ms 死线与这个
+    // 区间几乎重合，于是死线先到、此时 collectedItems 还是 0，aggregateList 会走
+    // 「到点但内容太少 → await all」那条分支；而这里的慢源是**永不 resolve** 的
+    // `new Promise(() => {})`，`await all` 于是永远不返回，用例以「Test timed out in
+    // 5000ms」收场（实测整文件跑 10 次挂 1 次、单跑 25 次全过）。
+    // 生产环境不存在这个悬挂：每个源的 fetch 都带 timeoutMs（见 aggregate.ts 的
+    // fetchUpstream 调用），`all` 一定会 settle。所以这是用例的时间余量问题，不是产品缺陷。
+    //
+    // 1000ms 相对实测上界（149ms）留了约 6.7 倍余量；慢源改成「4s 后 resolve」而不是
+    // 永不 resolve，这样万一死线还是被抢跑了，得到的是「partial 应为 true 实为
+    // undefined」的明确断言失败（约 4s），而不是一个看不出原因的 5s 超时。
+    const SOFT_DEADLINE_MS = 1000;
+    const SLOW_SOURCE_MS = 4000;
+    process.env.AGGREGATE_SOFT_DEADLINE_MS = String(SOFT_DEADLINE_MS);
+    installDeadlineMock(SLOW_SOURCE_MS);
     vi.resetModules();
     const fresh = await import('./aggregate');
     const sources = [
@@ -415,7 +442,7 @@ describe('aggregateList · 软死线部分结果', () => {
     // 快源的内容必须已经在结果里（部分结果而不是空结果）
     expect(result.items.length).toBeGreaterThanOrEqual(12);
     expect(result.items.some((item) => item.title.startsWith('dl-fast1'))).toBe(true);
-  });
+  }, 20_000);
 
   it('所有源都及时完成时 partial 省略（不影响正常路径）', async () => {
     process.env.AGGREGATE_SOFT_DEADLINE_MS = '5000';

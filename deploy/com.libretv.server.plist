@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  LibreTV launchd 用户代理（模板）
+
+  作用：登录时自动启动、进程意外退出时自动拉起（KeepAlive），
+        并把 stdout / stderr 落到程序目录的 logs/ 下，避免「服务静默挂掉、无日志可查」。
+
+  使用方法（把 __APP_DIR__ 换成实际程序目录，注意路径里不能有未转义的 &）：
+
+    sed "s|__APP_DIR__|$HOME/Applications/LibreTV|g" deploy/com.libretv.server.plist \
+      > ~/Library/LaunchAgents/com.libretv.server.plist
+    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.libretv.server.plist
+
+  常用命令：
+    launchctl print   "gui/$(id -u)/com.libretv.server"    # 看状态（state / last exit code / pid）
+    launchctl kickstart -k "gui/$(id -u)/com.libretv.server"  # 重启（-k 会先杀掉旧进程）
+    launchctl bootout  "gui/$(id -u)/com.libretv.server"   # 卸载（停服务）
+
+  排查提示：`launchctl bootstrap` 报 `Bootstrap failed: 5: Input/output error` 或
+  `launchctl print` 报 EIO，说明 **launchd 用户域已损坏**（不是本文件的问题），
+  重启机器即可恢复；重启后本文件会随登录自动加载。
+
+  与线上现有 plist 的关系：本模板的**键值**与线上 `~/Library/LaunchAgents/com.libretv.server.plist`
+  完全一致，差异只在注释与本文件多出来的 DOCTYPE 行。**线上那份不用动**（已正常工作，
+  改动只增加风险）；需要重新生成时按上面那两条 sed / bootstrap 命令做即可。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.libretv.server</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__APP_DIR__/start.sh</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__APP_DIR__</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <!-- Interactive：避免被系统按「后台任务」降优先级，播放/缓存下载对延迟敏感 -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <!-- 崩溃后至少间隔 10 秒再拉起，避免端口冲突时刷日志 -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>__APP_DIR__/logs/libretv.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__APP_DIR__/logs/libretv.err.log</string>
+
+  <!-- 只传 PATH：其余变量由 start.sh 从程序目录的 .env 注入。
+       注意 launchd 不继承交互式 shell 的代理变量，HTTPS_PROXY 等必须写进 .env。 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>
