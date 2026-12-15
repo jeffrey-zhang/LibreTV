@@ -1,0 +1,222 @@
+name: release
+
+# 每次 push 到 main 自动出一个新版本：算版本号 → 写 CHANGELOG → 打 tag → 构建 standalone 包
+# → 建 GitHub Release（含 SHA256SUMS）→ 派发 docker-publish 出多架构镜像。
+#
+# 版本规则（细节见 docs/releasing.md）：
+#   - 本分支用独立版本线（1.x），与上游 LibreSpark/LibreTV 的 2.x 编号解耦；
+#   - 上一个版本号取 CHANGELOG.md 最上面那段（不用 git describe：本仓库是 fork，
+#     本地与远端都有上游的 v2.x tag，用 `v*` 通配会拿到上游版本号）；
+#   - conventional commits 决定 bump：BREAKING CHANGE / `feat!:` → major、feat → minor、其余 → patch；
+#   - `v<当前版本>` 这个 tag 还不存在时进入 bootstrap：不 bump，直接用当前版本发布。
+#
+# 跳过本次发布：head commit 的标题以 `chore(release):` 开头（避免自己触发自己），
+# 或在 commit message 里写 `[skip release]`。
+#
+# 与 docker-publish 的关系：用 GITHUB_TOKEN 推的 tag 不会触发其他 workflow（GitHub 的限制），
+# 所以这里显式 `gh workflow run docker-publish.yml --ref <tag>` 派发一次；
+# 派发失败不影响 release 本身（镜像可稍后手动触发）。
+
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: write # 推送版本提交与 tag、创建 Release
+  actions: write # 派发 docker-publish（gh workflow run）
+
+# 串行执行：两次 push 并发时会各自算版本号并抢着打 tag
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # workflow_dispatch 时 github.event.head_commit 不存在，条件必须防御性书写
+    # 缩进必须与首行对齐：折叠标量里「比首行更缩进」的行会保留内嵌换行（表达式 lexer 虽容忍，
+    # 但没必要留这个不确定性）
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.head_commit != null &&
+      !startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !contains(github.event.head_commit.message, '[skip release]'))
+    steps:
+      # 需要全量历史与 tag：版本号要沿 CHANGELOG 往前找，对比链接要能算到上一个 tag
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # 测试不过不发布
+      - name: Typecheck
+        run: npm run typecheck
+
+      # 与 ci.yml 保持一致：lint 报错也不发版（当前基线 0 errors / 4 warnings，exit 0）
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: 计算版本号与更新日志
+        id: version
+        run: node scripts/release.mjs --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: 无需发布
+        if: steps.version.outputs.release != 'true'
+        run: |
+          {
+            echo '## 本次不发布'
+            echo
+            echo '上一个 tag 之后没有有效提交（只有 `chore(release):` 或 `Merge ...` 提交），版本号与 CHANGELOG 均未改动。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # next.config.ts 只在 DOCKER_BUILD=1 时启用 output: 'standalone'
+      - name: 构建 standalone 产物
+        if: steps.version.outputs.release == 'true'
+        env:
+          DOCKER_BUILD: '1'
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm run build
+
+      - name: 组装可移植包目录
+        if: steps.version.outputs.release == 'true'
+        working-directory: .next/standalone
+        run: |
+          # standalone 只含 server.js 与按需 trace 的 node_modules，
+          # 静态资源与 public 需按 Dockerfile 的方式补进来
+          cp -r ../../public ./public
+          mkdir -p ./.next
+          cp -r ../static ./.next/static
+
+          # sharp 会把构建机的平台二进制（@img/sharp-linuxmusl-x64）带进产物，
+          # 不剔除的话这个包只能在 x64 上跑，失去跨架构的意义
+          rm -rf node_modules/sharp node_modules/@img
+
+          # next build 会把项目根的 .env* 一并复制进 standalone（本地实测会带 PASSWORD）。
+          # 发布包是公开下载的，绝不能带任何环境文件；删完再兜底校验
+          rm -f .env .env.*
+          if find . -maxdepth 1 -name '.env*' | grep -q .; then
+            echo '::error::产物里仍有 .env 文件，拒绝发布'
+            find . -maxdepth 1 -name '.env*'
+            exit 1
+          fi
+
+          # 兜底校验：只要还有 .node，就说明有原生模块漏了，宁可失败也不要发一个坏包
+          if find . -name '*.node' | grep -q .; then
+            echo '::error::产物里仍有原生模块，跨架构不可用：'
+            find . -name '*.node'
+            exit 1
+          fi
+
+      - name: 冒烟测试
+        if: steps.version.outputs.release == 'true'
+        working-directory: .next/standalone
+        run: |
+          # 必须重定向输出：后台进程占着 stdout 会让这一步一直挂着不结束
+          PORT=3000 HOSTNAME=127.0.0.1 node server.js > /tmp/standalone.log 2>&1 &
+          SERVER_PID=$!
+          for i in $(seq 1 30); do
+            sleep 1
+            if curl -fsS http://127.0.0.1:3000/api/status > /dev/null; then
+              echo "启动正常（${i}s）"
+              kill "$SERVER_PID"
+              exit 0
+            fi
+          done
+          echo '::error::standalone 包启动失败，不发布'
+          cat /tmp/standalone.log
+          kill "$SERVER_PID" 2> /dev/null || true
+          exit 1
+
+      - name: 打包
+        if: steps.version.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/libretv-${VERSION}-standalone.tar.gz" -C .next/standalone .
+          (cd dist && sha256sum "libretv-${VERSION}-standalone.tar.gz" > SHA256SUMS)
+          ls -lh dist
+
+      - name: 上传构建产物
+        if: steps.version.outputs.release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ steps.version.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      # 提交与打 tag 放在构建之后：产物不合格就不留任何版本痕迹
+      - name: 提交版本号与更新日志并打 tag
+        if: steps.version.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          BUMP: ${{ steps.version.outputs.bump }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # bootstrap（首个版本）时 bump=false：版本号与 CHANGELOG 都是手写好的，没有要提交的改动
+          if [ "$BUMP" = "true" ]; then
+            git add package.json package-lock.json CHANGELOG.md
+            if git diff --cached --quiet; then
+              echo '::notice::版本号与更新日志没有变化，跳过提交'
+            else
+              git commit -m "chore(release): v${VERSION}"
+            fi
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" > /dev/null; then
+            echo "::notice::tag ${TAG} 已存在，跳过创建"
+          else
+            git tag -a "${TAG}" -m "v${VERSION}"
+          fi
+
+          git push origin HEAD:main
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > /dev/null; then
+            echo "::notice::远端已有 tag ${TAG}"
+          else
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: 创建 Release 并上传资产
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NOTES_FILE: ${{ steps.version.outputs.notes_file }}
+        run: |
+          # 已存在的 Release 只补资产、不覆盖说明（说明可能是人工改过的）
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::notice::Release $TAG 已存在，只更新附件，说明保持不变"
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file "$NOTES_FILE"
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+
+      # 用 GITHUB_TOKEN 推的 tag 不会触发其他 workflow，workflow_dispatch 是例外，
+      # 所以显式派发一次；失败只告警，不阻塞 release（镜像可稍后在 Actions 页面手动触发）
+      - name: 派发 docker-publish 构建多架构镜像
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh workflow run docker-publish.yml --ref "$TAG"; then
+            echo "已派发 docker-publish（ref=${TAG}），镜像构建约需 10~20 分钟"
+          else
+            echo "::warning::docker-publish 派发失败，可在 Actions 页面手动触发（ref 选 ${TAG}）"
+          fi

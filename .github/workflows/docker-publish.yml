@@ -1,6 +1,6 @@
 name: docker-publish
 
-# 推送版本 tag（如 v2.0.1）时自动构建并发布镜像到 GHCR 与 Docker Hub；
+# 推送版本 tag（如 v1.0.1）时自动构建并发布镜像到 GHCR 与 Docker Hub；
 # 也可在 Actions 页面手动触发。
 # GHCR 使用内置 GITHUB_TOKEN，无需配置 secrets；Docker Hub 需在仓库
 # Settings → Secrets and variables → Actions 配置 DOCKER_USERNAME 与
@@ -76,7 +76,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # tag v2.0.1 → 2.0.1 / 2.0 / latest 三个标签（在 merge job 里统一打）
+      # tag v1.0.1 → 1.0.1 / 1.0 / latest 三个标签（在 merge job 里统一打）
       - id: meta
         uses: docker/metadata-action@v5
         with:
