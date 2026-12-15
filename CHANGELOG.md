@@ -10,6 +10,14 @@
 `1.0.0` 的段落为人工撰写的基线；此后每个版本的段落由 `scripts/release.mjs` 按 conventional commits
 自动生成并前插到本文件（分组：新功能 / 修复 / 性能 / 重构 / 文档 / 测试 / 构建与 CI / 其他）。
 
+## [1.0.2] - 2026-12-15
+
+### 文档
+
+- readme typo update (7eb541b)
+
+**完整对比**：[v1.0.1...v1.0.2](https://github.com/jeffrey-zhang/LibreTV/compare/v1.0.1...v1.0.2)
+
 ## [1.0.1] - 2026-12-15
 
 ### 文档
