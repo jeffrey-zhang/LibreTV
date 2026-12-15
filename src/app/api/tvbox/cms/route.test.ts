@@ -14,7 +14,9 @@ import { GET } from './route';
  * 1. 搜索兼容：TVBox 搜索发的是 `?wd=老友记&ac=detail`（带 ac=detail、不带 ids），
  *    旧逻辑按 `ac==='detail'` 判定详情 → 返回空列表 → 电视端搜不到。修复后只认 ids。
  *    本文件用「ac=detail&wd=老友记 必须有结果」锁住该修复，防止被改回详情分支。
- * 2. 分类扩展：ac=class 返回 92 项（9 一级 + 83 可见叶），一级分类 t=movie 能取到内容。
+ * 2. 分类栏口径：默认 ac=class 只返回 9 个一级（TVBox 分类栏只能顶部一字排开，
+ *    92 项会拉得很长）；`TVBOX_CLASS_LEAVES=1` 才恢复 92 项全量。
+ *    一级分类 t=movie 能取到内容，二级分类 id 即使不在 class 列表里也能直接请求。
  * 3. 源来自服务端配置：浏览器新增源后，同进程下一次请求就能用上。
  * 4. 内容缓存：X-Cache HIT/MISS、ETag、If-None-Match→304、与发现页共享同一份缓存。
  *
@@ -132,7 +134,7 @@ afterEach(async () => {
 });
 
 describe('GET /api/tvbox/cms', () => {
-  it('ac=class 返回 92 项（9 一级 + 83 可见叶），含耽美但不含「耽美·精选」', async () => {
+  it('ac=class 默认只返回 9 个一级分类（电视端分类栏一行放得下）', async () => {
     installFetchMock();
     const res = await GET(makeRequest('ac=class'));
     expect(res.status).toBe(200);
@@ -142,19 +144,6 @@ describe('GET /api/tvbox/cms', () => {
       list?: unknown;
     };
     expect(data.code).toBe(1);
-    expect(data.class).toHaveLength(92);
-    expect(data.class[0]).toEqual({ type_id: 'movie', type_name: '电影' });
-    expect(data.class[1]).toEqual({ type_id: 'movie_action', type_name: '电影·动作片' });
-    expect(data.class).toContainEqual({ type_id: 'bl', type_name: '耽美' });
-    // 纯分类响应不应携带 list
-    expect(data.list).toBeUndefined();
-  });
-
-  it('TVBOX_CLASS_LEAVES=0 时只返回 9 个一级', async () => {
-    process.env.TVBOX_CLASS_LEAVES = '0';
-    installFetchMock();
-    const res = await GET(makeRequest('ac=class'));
-    const data = (await res.json()) as { class: Array<{ type_id: string; type_name: string }> };
     expect(data.class).toHaveLength(9);
     expect(data.class.map((c) => c.type_id)).toEqual([
       'movie',
@@ -167,6 +156,77 @@ describe('GET /api/tvbox/cms', () => {
       'bl',
       'other',
     ]);
+    expect(data.class[0]).toEqual({ type_id: 'movie', type_name: '电影' });
+    // 二级分类（叶子）默认不下发：TVBox 没有一级/二级折叠菜单
+    expect(data.class.some((c) => c.type_id === 'movie_action')).toBe(false);
+    // 纯分类响应不应携带 list
+    expect(data.list).toBeUndefined();
+  });
+
+  it('TVBOX_CLASS_LEAVES=1 时恢复 92 项全量（9 一级 + 83 可见叶），含耽美但不含「耽美·精选」', async () => {
+    process.env.TVBOX_CLASS_LEAVES = '1';
+    installFetchMock();
+    const res = await GET(makeRequest('ac=class'));
+    const data = (await res.json()) as {
+      code: number;
+      class: Array<{ type_id: string; type_name: string }>;
+      list?: unknown;
+    };
+    expect(data.code).toBe(1);
+    expect(data.class).toHaveLength(92);
+    expect(data.class[0]).toEqual({ type_id: 'movie', type_name: '电影' });
+    expect(data.class[1]).toEqual({ type_id: 'movie_action', type_name: '电影·动作片' });
+    expect(data.class).toContainEqual({ type_id: 'bl', type_name: '耽美' });
+    expect(data.class.map((c) => c.type_name)).not.toContain('耽美·精选');
+    // 纯分类响应不应携带 list
+    expect(data.list).toBeUndefined();
+  });
+
+  it.each(['0', '', 'true', 'yes', ' 1', '2'])(
+    'TVBOX_CLASS_LEAVES=%j 等非字面量 1 的取值回落默认 9 项（门禁是 === "1"，不是 !== "0"）',
+    async (value) => {
+      process.env.TVBOX_CLASS_LEAVES = value;
+      installFetchMock();
+      const res = await GET(makeRequest('ac=class'));
+      const data = (await res.json()) as {
+        class: Array<{ type_id: string }>;
+        total: number;
+      };
+      expect(data.class).toHaveLength(9);
+      expect(data.total).toBe(9);
+    }
+  );
+
+  it('列表响应的 class 字段默认也是 9 个一级，TVBOX_CLASS_LEAVES=1 时 92 项', async () => {
+    installFetchMock();
+    const res = await GET(makeRequest('ac=list&t=movie&pg=1'));
+    const data = (await res.json()) as {
+      code: number;
+      class: Array<{ type_id: string; type_name: string }>;
+      list: Array<{ vod_name: string }>;
+    };
+    expect(data.code).toBe(1);
+    expect(data.class).toHaveLength(9);
+    expect(data.class.map((c) => c.type_id)).toEqual([
+      'movie',
+      'tv',
+      'variety',
+      'anime',
+      'short',
+      'doc',
+      'sports',
+      'bl',
+      'other',
+    ]);
+    expect(data.list.length).toBeGreaterThan(0);
+
+    // 同一进程内切换开关（不重启）即恢复全量：classList() 每次请求都读 env
+    process.env.TVBOX_CLASS_LEAVES = '1';
+    const full = await GET(makeRequest('ac=list&t=tv&pg=1'));
+    const fullData = (await full.json()) as {
+      class: Array<{ type_id: string; type_name: string }>;
+    };
+    expect(fullData.class).toHaveLength(92);
   });
 
   it('ac=detail&wd=老友记 走搜索分支（核心修复：必须有结果，不能返回空）', async () => {
@@ -189,12 +249,18 @@ describe('GET /api/tvbox/cms', () => {
     expect(calledUrls.some((u) => u.includes('ids='))).toBe(false);
   });
 
-  it('ac=list&t=movie_action&pg=1 二级分类有结果', async () => {
+  it('ac=list&t=movie_action&pg=1 二级分类有结果（即使该 id 不在默认 class 列表里）', async () => {
     installFetchMock();
     const res = await GET(makeRequest('ac=list&t=movie_action&pg=1'));
     expect(res.status).toBe(200);
-    const data = (await res.json()) as { code: number; list: Array<{ vod_name: string }> };
+    const data = (await res.json()) as {
+      code: number;
+      list: Array<{ vod_name: string }>;
+      class: Array<{ type_id: string }>;
+    };
     expect(data.code).toBe(1);
+    // 分类栏默认不下发叶子，但直接按叶子 id 请求仍然能取到内容（老配置/直达链接不失效）
+    expect(data.class.some((c) => c.type_id === 'movie_action')).toBe(false);
     expect(data.list.length).toBeGreaterThan(0);
   });
 

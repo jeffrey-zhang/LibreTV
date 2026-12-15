@@ -27,7 +27,7 @@ export const runtime = 'nodejs';
  * TVBox 里只加一条「LibreTV 聚合」，搜索、列表、播放就都和发现页一致了。
  *
  * 支持的参数与苹果CMS 一致：
- *   ?ac=class               分类列表（92 项 = 9 个一级 + 83 个可见叶子）
+ *   ?ac=class               分类列表（默认 9 个一级；设 TVBOX_CLASS_LEAVES=1 恢复 92 项）
  *   ?ac=list&pg=1&t=<分类>   分类列表（t 可传一级，服务端展开并按页轮转）
  *   ?wd=关键词              聚合搜索
  *   ?ac=detail&ids=<id>     详情（多条线路并列）
@@ -74,10 +74,17 @@ function pickCategoryId(url: URL): string {
 
 /**
  * TVBox 分类栏。
- * `TVBOX_CLASS_LEAVES=0` 时只返回 9 个一级（电视端分类栏嫌长时的开关）。
+ *
+ * 默认只返回 9 个一级分类：TVBox（电视端）的分类栏只能把分类在顶部一字排开，
+ * 没有一级/二级折叠菜单，92 项会拉成很长的一行、遥控器翻找极慢。
+ * 一级分类本身仍可正常点开浏览——`aggregateList` 会把一级展开成它下面全部叶子
+ * （按页轮转），所以砍掉叶子只影响「能点到哪些分类」，不影响取数能力。
+ *
+ * 少数用户仍想在电视上点二级分类时，设 `TVBOX_CLASS_LEAVES=1` 恢复全量 92 项
+ * （9 个一级 + 83 个可见二级，二级名带 `一级·` 前缀）。
  */
 function classList(): Array<{ type_id: string; type_name: string }> {
-  const withLeaves = process.env.TVBOX_CLASS_LEAVES !== '0';
+  const withLeaves = process.env.TVBOX_CLASS_LEAVES === '1';
   const items = withLeaves
     ? AGGREGATED_CATEGORIES
     : AGGREGATED_CATEGORIES.filter((item) => item.id === item.groupId);

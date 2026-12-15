@@ -52,7 +52,7 @@
 | `SOURCES_MAX` | `20` | 源数量上限，clamp 到 1..100；超出后 `POST /api/sources` 返回 409 |
 | `SOURCES_LOCKED` | 空 | 设为 `1` 时源只读：写接口返回 403，发现页弹窗禁用增删。**公网部署建议开** |
 | `SOURCES_ALLOW_PRIVATE` | 空 | 设为 `1` 时允许内网/回环采集站地址取数（自建 LAN CMS），默认仍走严格 SSRF 校验 |
-| `TVBOX_CLASS_LEAVES` | `1` | 设为 `0` 时 `ac=class` 只返回 9 个一级分类（电视端分类栏嫌长时用） |
+| `TVBOX_CLASS_LEAVES` | `0` | 默认 `0`：`ac=class`（及列表响应的 `class` 字段）只返回 9 个一级分类——TVBox 分类栏只能顶部一字排开、无一级/二级折叠菜单，92 项会拉得很长。设为 `1` 恢复 92 项全量（9 个一级 + 83 个可见二级，二级名带 `一级·` 前缀）。一级分类点进去由服务端展开全部叶子，浏览能力不受影响 |
 | `DISCOVER_CACHE_TTL` | `90`（秒） | 分类**内容**的服务端缓存时长，取值 0~3600；`0` 关闭缓存（响应头变 `no-store`）。发现页与 TVBox 共用同一份缓存，源集合变更会自动失效；发现页增删源后会自动带 `nocache=1` 重取，`?nocache=1` 也可手动强制刷新。配了 `PASSWORD` 且未开 `DISABLE_AUTH` 时，`/api/tvbox/cms` 的响应头是 `private` + `Vary: Cookie`（共享缓存不得跨客户端复用），免密部署为 `public` |
 | `DISCOVER_WARM_ENABLED` | `1` | 分类内容后台定时预热开关；`0` 关闭（`/api/status` 的 `discoverWarm.enabled` 同步为 false） |
 | `DISCOVER_WARM_INTERVAL` | `1800`（秒） | 预热间隔，clamp 300~86400。启动后延迟 `DISCOVER_WARM_DELAY` 秒开始首轮 |
