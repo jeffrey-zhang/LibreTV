@@ -80,6 +80,10 @@ gh workflow run release.yml --ref main
 git commit -m "docs: 修正错别字 [skip release]"
 ```
 
+> ⚠️ 这个标记是**按字面量在整条 commit message（含正文）里做子串匹配**的：如果某次提交的说明文字
+> 里提到了这个标记本身（例如写文档时把规则原样抄进正文），也会被判定成跳过。要提及它请改用
+> 中文描述（如「跳过标记」），不要写出字面量。
+
 **不发布的其他情况**：上一个 tag 之后没有任何有效提交（只有 `chore(release):` / `Merge ...`）→
 脚本输出 `release=false`，workflow 只写一条运行摘要，不构建、不提交、不打 tag。
 
