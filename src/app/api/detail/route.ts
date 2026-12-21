@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsRequestHeaders, parseDetailPageHtml, tryParseDetail } from '@/lib/cms-parser';
+import { cmsRequestHeaders, parseCmsJson, parseDetailPageHtml, tryParseDetail } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import type { SourceConfig, VideoDetail } from '@/lib/types';
@@ -63,7 +63,7 @@ export async function GET(req: Request) {
     const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
     const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
     if (res.ok) {
-      const data = await res.json();
+      const data = parseCmsJson(await res.text());
       // 用返回值表达「没有数据」：null = 该源没有这条资源（区别于上游格式异常）
       const detail = tryParseDetail(data, source);
       if (detail && detail.episodes.length > 0) {

@@ -4,7 +4,7 @@ import {
   parseMp4VideoResolution,
   parseTsVideoResolution,
 } from './codec-parse';
-import { cmsRequestHeaders, parseDetailPageHtml, tryParseDetail } from './cms-parser';
+import { cmsRequestHeaders, parseCmsJson, parseDetailPageHtml, tryParseDetail } from './cms-parser';
 import { fetchUpstream } from './fetch-utils';
 import { inferHeightFromBitrate } from './quality';
 import { checkUpstreamAllowed } from './ssrf';
@@ -279,7 +279,7 @@ async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSign
   const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
   const res = await fetchUpstream(api, { timeoutMs: 6000, headers: cmsRequestHeaders(), signal });
   if (res.ok) {
-    const detail = tryParseDetail(await res.json(), source);
+    const detail = tryParseDetail(parseCmsJson(await res.text()), source);
     if (detail && detail.episodes.length > 0) return detail.episodes;
     // 列表接口无内容 → 继续尝试详情页
   }
