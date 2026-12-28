@@ -18,11 +18,17 @@
   var LS_BASE = 'ltvx-history-baseline';  // {记录id: 发现更新时的总集数}
   var LS_CHECK = 'ltvx-history-checked';  // {记录id: 上次核对时间}
   var LS_TOTAL = 'ltvx-history-total';    // {记录id: 核对到的最新总集数}（用于刷新已经打开的历史面板）
+  var LS_FAIL = 'ltvx-history-failed';    // {记录id: 上次核对失败时间}（失败也要退避，别每次刷新都重打）
   var LS_HOME_SOURCE = 'ltvx-home-source'; // 首页片源推荐选中的片源（'agg' 或源的 key）
   var LS_HOME_MODE = 'ltvx-home-mode';     // 'source' 片源推荐 | 'douban' 原豆瓣/热榜
   var LS_CLS = 'ltvx-classes';            // {源key: {t, list}} 各源分类表缓存
   var CHECK_INTERVAL = 3 * 60 * 60 * 1000; // 后台定时核对：每条记录最多 3 小时一次
-  var OPEN_CHECK_INTERVAL = 15 * 60 * 1000; // 打开观看历史时：15 分钟内核对过的不再重复核对
+  // 手动打开观看历史面板时：最多 30 秒内不重复核对同一条记录。
+  // 这里原来是 15 分钟，用户「刚核对完就赶上源站更新」时会一直看到旧集数（例如仙逆 172→173），
+  // 所以打开面板这种明确要看最新数据的行为只用短窗口去重（避免连点造成重复请求），
+  // 后台定时核对仍然是 3 小时一次，不会因此增加请求量。
+  var OPEN_CHECK_INTERVAL = 30 * 1000;
+  var CHECK_CONCURRENCY = 3;              // 单轮核对的最大并发数（串行等 16 条要十几秒）
   var MAX_CHECK = 20;                     // 单轮最多核对条数
   var MAX_AGE = 45 * 24 * 3600 * 1000;    // 只核对 45 天内看过的
   var HOME_ROW_TTL = 10 * 60 * 1000;      // 首页各栏目结果缓存时间
@@ -227,24 +233,44 @@
       g.onerror = function () { res(); };
     });
   }
+  // 核对一条记录的最新总集数：成功拿到剧集数组时返回数组长度；
+  // 失败（接口没响应 / 返回结构不对 / 抛异常）返回 null，调用方据此「不记 checked」，
+  // 这样一次上游超时不会让这条记录在 15 分钟~3 小时内都不再重试。
   function fetchEpisodeTotal(entry, sources) {
-    if (!entry.vodId) return Promise.resolve(0);
+    if (!entry.vodId) return Promise.resolve(null);
     var url = entry.sourceUrl;
     if (!url) {
       var hit = sources.filter(function (s) { return s.key === entry.sourceKey; })[0];
       url = hit && hit.url;
     }
-    if (!url) return Promise.resolve(0);
+    if (!url) return Promise.resolve(null);
     var src = JSON.stringify({ key: entry.sourceKey, name: entry.sourceKey, url: url });
     return getJson('/api/detail?source=' + encodeURIComponent(src) + '&id=' + encodeURIComponent(entry.vodId))
-      .then(function (d) { return d && Array.isArray(d.episodes) ? d.episodes.length : 0; })
-      .catch(function () { return 0; });
+      .then(function (d) { return d && Array.isArray(d.episodes) ? d.episodes.length : null; })
+      .catch(function () { return null; });
   }
-  var refreshing = false;
+  // 通知应用自带的「观看历史」面板（React）重新查一次：它订阅的是 Dexie 的 liveQuery，
+  // 而我们这里用原生 IndexedDB 写 totalEpisodes，Dexie 感知不到这次写入。
+  function notifyHistoryUpdated() {
+    try { window.dispatchEvent(new Event('ltvx-history-updated')); } catch (e) { /* 忽略 */ }
+  }
+  // 在途刷新持有的是 Promise 而不是布尔值：已有刷新在跑时把同一个 Promise 交出去，
+  // 调用方（例如 openDrawer 里「等核对完再重载列表」）就能真正等到最新数据，
+  // 而不是立刻拿到旧快照。结束时无论成功失败都必须清空，否则后续刷新会被永久挡住。
+  var refreshingPromise = null;
   function refreshHistory(minInterval) {
-    if (refreshing) return Promise.resolve();
-    var interval = minInterval || CHECK_INTERVAL;
-    refreshing = true;
+    if (refreshingPromise) return refreshingPromise;
+    // minInterval 允许传 0（强制核对，忽略去重窗口），所以不能用 || 兜底
+    var interval = minInterval == null ? CHECK_INTERVAL : minInterval;
+    refreshingPromise = doRefreshHistory(interval).catch(function () { /* 静默 */ }).then(function () {
+      refreshingPromise = null;
+      // 自绘面板还开着（后台定时核对也可能走到这里）：用最新数据重渲染，别留旧快照
+      if (drawer.root) loadDrawerItems();
+      decorateSoon();
+    });
+    return refreshingPromise;
+  }
+  function doRefreshHistory(interval) {
     var db = null;
     var sources = [];
     return Promise.all([openDB(), getSources()]).then(function (r) {
@@ -258,6 +284,7 @@
       var checked = lsGet(LS_CHECK, {});
       var base = lsGet(LS_BASE, {});
       var totals = lsGet(LS_TOTAL, {});
+      var failed = lsGet(LS_FAIL, {});
       // 已经追平的记录清掉基线；不存在的记录清掉缓存
       var alive = {};
       all.forEach(function (e) {
@@ -267,27 +294,42 @@
       Object.keys(totals).forEach(function (id) { if (!alive[id]) delete totals[id]; });
       Object.keys(checked).forEach(function (id) { if (!alive[id]) delete checked[id]; });
       Object.keys(base).forEach(function (id) { if (!alive[id]) delete base[id]; });
+      Object.keys(failed).forEach(function (id) { if (!alive[id]) delete failed[id]; });
+      // 去重看「最近一次尝试」（成功记 checked，失败记 failed）：源站已删除 / 404 的记录
+      // 不该每次 DOM 变动都被重打一次；interval=0（打开面板的首轮强制核对）时 last 恒满足 >= 0，仍会重试。
       var cand = all.filter(function (e) {
-        return e.vodId && (now - e.timestamp) < MAX_AGE && (!checked[e.id] || now - checked[e.id] > interval);
+        var last = Math.max(checked[e.id] || 0, failed[e.id] || 0);
+        return e.vodId && (now - e.timestamp) < MAX_AGE && (!last || now - last >= interval);
       }).sort(function (a, b) { return b.timestamp - a.timestamp; }).slice(0, MAX_CHECK);
-      var chain = Promise.resolve();
-      cand.forEach(function (entry) {
-        chain = chain.then(function () {
-          return fetchEpisodeTotal(entry, sources).then(function (total) {
-            checked[entry.id] = now;
-            if (total > entry.totalEpisodes) {
-              // 基线 = 发现更新时这条记录的总集数
-              if (base[entry.id] == null || entry.totalEpisodes < base[entry.id]) base[entry.id] = entry.totalEpisodes;
-              totals[entry.id] = total;
-              return writeTotal(db, entry.id, total);
-            }
-          });
-        });
+      var updated = 0; // 本轮真正写回最新集数的条数
+      // 并发上限 CHECK_CONCURRENCY 的小池：每条都串行等的话 16 条记录可能要十几秒，
+      // 打开面板时的等待时间太明显。checked / base / totals 统一在全部任务结束后写回一次。
+      var cursor = 0;
+      function next() {
+        if (cursor >= cand.length) return Promise.resolve();
+        var entry = cand[cursor];
+        cursor++;
+        return fetchEpisodeTotal(entry, sources).then(function (total) {
+          // 只有核对成功才记 checked；失败只记 failed（本轮之后按 interval 退避，不会立刻重打）
+          if (total == null) { failed[entry.id] = now; return; }
+          delete failed[entry.id];
+          checked[entry.id] = now;
+          if (total > entry.totalEpisodes) {
+            // 基线 = 发现更新时这条记录的总集数
+            if (base[entry.id] == null || entry.totalEpisodes < base[entry.id]) base[entry.id] = entry.totalEpisodes;
+            totals[entry.id] = total;
+            updated++;
+            return writeTotal(db, entry.id, total);
+          }
+        }).then(next, next);
+      }
+      var workers = [];
+      for (var i = 0; i < Math.min(CHECK_CONCURRENCY, cand.length); i++) workers.push(next());
+      return Promise.all(workers).then(function () {
+        lsSet(LS_CHECK, checked); lsSet(LS_BASE, base); lsSet(LS_TOTAL, totals); lsSet(LS_FAIL, failed);
+        // 有写回才通知 React 面板重查（没有变化时不必让它重跑一次查询）
+        if (updated) notifyHistoryUpdated();
       });
-      return chain.then(function () { lsSet(LS_CHECK, checked); lsSet(LS_BASE, base); lsSet(LS_TOTAL, totals); });
-    }).catch(function () { /* 静默 */ }).then(function () {
-      refreshing = false;
-      decorateSoon();
     });
   }
   // ---- 给应用自带的「观看历史」面板加「更新 N 集」标记 ----
@@ -366,6 +408,7 @@
   var ICON_SEARCH = '<svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"></path></svg>';
   var ICON_FILM = '<svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 4v16m10-16v16M7 8h10M7 12h10"></path></svg>';
   var drawer = { items: [], query: '', root: null, toast: null };
+  var openForcedOnce = false; // 本次页面加载内是否已为「打开面板」强制核对过一次（见 openDrawer）
 
   function fmtClock(sec) {
     sec = Math.floor(sec || 0);
@@ -502,9 +545,21 @@
       });
     });
     loadDrawerItems();
-    // 打开面板时顺手核对一次最新集数（核对完自动刷新列表）
-    refreshHistory(OPEN_CHECK_INTERVAL).then(function () {
+    // 打开面板时顺手核对一次最新集数（核对完自动刷新列表）。
+    // 本次页面加载内第一次打开忽略 checked 去重窗口（interval=0）：用户点开历史就是想看最新集数，
+    // 而「刚被后台核对过」的记录恰恰可能刚好错过源站更新；之后的重复打开与后台 tick
+    // 仍然走 OPEN_CHECK_INTERVAL 的短窗口去重，不会因为连点反复打接口。
+    var joinedInFlight = !!refreshingPromise; // 打开时已有一轮在途（例如 start() 的后台核对）
+    var openInterval = openForcedOnce ? OPEN_CHECK_INTERVAL : 0;
+    if (!joinedInFlight) openForcedOnce = true;
+    refreshHistory(openInterval).then(function () {
       if (drawer.root) loadDrawerItems();
+      if (joinedInFlight && !openForcedOnce) {
+        // 刚才只是搭了别人的在途轮次，那一轮可能用的是 3 小时窗口、把这条记录跳过了：
+        // 等它结束再补一次强制核对，保证「点开面板看到的就是最新集数」
+        openForcedOnce = true;
+        refreshHistory(0).then(function () { if (drawer.root) loadDrawerItems(); });
+      }
     });
   }
 

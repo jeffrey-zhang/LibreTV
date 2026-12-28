@@ -1,7 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
-import { useLiveQuery } from 'dexie-react-hooks';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Drawer } from './drawer';
 import { ConfirmDialog } from './confirm-dialog';
@@ -30,11 +29,46 @@ import { resolveSource, useAppStore } from '@/lib/store';
 const VISIBLE_LIMIT = 50;
 
 export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
-  // 全量读取（上限即 DB 淘汰上限）：默认只渲染最近若干条，搜索时覆盖更早的记录
-  const history = useLiveQuery(
-    () => db.history.orderBy('timestamp').reverse().limit(MAX_HISTORY).toArray(),
-    [open]
-  );
+  // 列表不用 useLiveQuery：注入脚本（public/ltv-extra.js）核对最新集数后是用原生 IndexedDB 写
+  // history.totalEpisodes 的，Dexie 收不到通知；而「把 revision 塞进 useLiveQuery 的 deps 去重建
+  // liveQuery」在本项目实测不生效（Dexie 会新建事务但发不出 IDB 读请求、不 emit，面板仍是旧集数）。
+  // 所以改成显式读库：打开面板、收到 ltvx-history-updated 事件、面板内写操作之后都重新 toArray() 一次。
+  const [history, setHistory] = useState<HistoryEntry[] | undefined>(undefined);
+  const [historyRevision, setHistoryRevision] = useState(0);
+
+  const loadHistory = useCallback(() => {
+    // alive 标记防止卸载后 setState（useEffect 清理时调用返回的 cancel 函数）
+    let alive = true;
+    db.history
+      .orderBy('timestamp')
+      .reverse()
+      .limit(MAX_HISTORY)
+      .toArray()
+      .then((rows) => {
+        if (alive) setHistory(rows);
+      })
+      .catch(() => {
+        // 读失败时至少结束 loading 态，不留白屏
+        if (alive) setHistory((prev) => prev ?? []);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 打开面板 / 收到 ltv-extra 的更新事件（revision 自增）时重新读一次
+  useEffect(() => {
+    if (!open) return;
+    return loadHistory();
+  }, [open, historyRevision, loadHistory]);
+
+  // ltv-extra 用原生 IndexedDB 写完 totalEpisodes 后派发这个事件，收到就重新读库
+  useEffect(() => {
+    const onUpdated = () => setHistoryRevision((n) => n + 1);
+    window.addEventListener('ltvx-history-updated', onUpdated);
+    return () => window.removeEventListener('ltvx-history-updated', onUpdated);
+  }, []);
+
   const { toast } = useToast();
   const [confirmClear, setConfirmClear] = useState(false);
   const [query, setQuery] = useState('');
@@ -112,7 +146,11 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
           )}
           <ul className="space-y-2">
             {visible.map((item) => (
-              <HistoryItem key={`${item.sourceKey}_${item.vodId}`} item={item} />
+              <HistoryItem
+                key={`${item.sourceKey}_${item.vodId}`}
+                item={item}
+                onChanged={loadHistory}
+              />
             ))}
           </ul>
         </>
@@ -127,7 +165,10 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
         confirmLabel="清空"
         onCancel={() => setConfirmClear(false)}
         onConfirm={() => {
-          void clearAllHistory().then(() => toast('观看历史已清空', 'success'));
+          void clearAllHistory().then(() => {
+            loadHistory(); // 列表不再订阅 liveQuery，写操作后要自己重读一次
+            toast('观看历史已清空', 'success');
+          });
           setConfirmClear(false);
         }}
       />
@@ -135,7 +176,7 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
   );
 }
 
-function HistoryItem({ item }: { item: HistoryEntry }) {
+function HistoryItem({ item, onChanged }: { item: HistoryEntry; onChanged: () => void }) {
   // 精确订阅：整份 useAppStore() 会让每条历史在任意 store 变化（搜索健康度、测活写回等）时重渲染
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
@@ -160,6 +201,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
 
   const remove = () => {
     void removeHistory(item.sourceKey, item.vodId).then(() => {
+      onChanged(); // 列表不再订阅 liveQuery：删除后重读一次
       // 轻操作：给撤销窗口，恢复时写回原记录
       toast('已删除该记录', 'info', {
         action: {
@@ -176,7 +218,10 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
               playbackPosition: item.playbackPosition,
               duration: item.duration,
               timestamp: item.timestamp,
-            }).then(() => toast('已恢复', 'success'));
+            }).then(() => {
+              onChanged(); // 撤销写回后同样重读
+              toast('已恢复', 'success');
+            });
           },
         },
       });
@@ -188,8 +233,10 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
       <Link
         href={href}
         onClick={() => {
-          // 点击即同步一次时间戳，置顶最近观看
-          upsertHistory({ ...item, timestamp: Date.now() }).catch(() => {});
+          // 点击即同步一次时间戳，置顶最近观看；写完后重读，让列表顺序/时间文案跟上
+          upsertHistory({ ...item, timestamp: Date.now() })
+            .then(() => onChanged())
+            .catch(() => {});
         }}
         className="block bg-card hover:bg-hover rounded-lg p-3 pr-10 transition-colors"
       >
