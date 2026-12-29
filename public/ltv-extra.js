@@ -1,7 +1,8 @@
 /*!
  * ltv-extra.js —— LibreTV 本机增强脚本（public/ 下的静态文件，由 layout 客户端 chunk 注入加载）
  *
- *   1) 观看历史：定期向点播源核对最新集数，同步到历史记录，并在历史列表里标出「更新 N 集」
+ *   1) 观看历史：定期向点播源核对最新集数，同步到历史记录，并在历史列表里标出「更新至 N 集」
+ *      以及每条记录的最后检查时间（成功核对时间与失败重试时间取较大值）
  *   2) 播放页顶栏：右上角增加「观看历史」按钮（自绘的观看历史面板）
  *   3) 首页：「片源推荐」区块，可切换不同点播源的推荐，可切回原来的豆瓣 / 热榜
  *
@@ -55,6 +56,18 @@
     if (diff < 7 * 24 * 3600 * 1000) return Math.floor(diff / 86400000) + ' 天前';
     var d = new Date(ts), p = function (n) { return (n < 10 ? '0' : '') + n; };
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  // 一条记录「最后一次检查」时间：成功核对（LS_CHECK）与失败重试（LS_FAIL）取较大值，
+  // 没有核对记录时返回 0（面板显示「尚未核对」）。
+  function lastCheckTime(id) {
+    var checked = lsGet(LS_CHECK, {});
+    var failed = lsGet(LS_FAIL, {});
+    return Math.max(checked[id] || 0, failed[id] || 0);
+  }
+  // 历史条目里的「最后检查」文案：相对时间，从未核对过显示「尚未核对」
+  function checkLabel(id) {
+    var ts = lastCheckTime(id);
+    return ts > 0 ? '最后检查：' + fmtTime(ts) : '最后检查：尚未核对';
   }
   function watchHref(e) {
     var q = new URLSearchParams();
@@ -301,7 +314,6 @@
         var last = Math.max(checked[e.id] || 0, failed[e.id] || 0);
         return e.vodId && (now - e.timestamp) < MAX_AGE && (!last || now - last >= interval);
       }).sort(function (a, b) { return b.timestamp - a.timestamp; }).slice(0, MAX_CHECK);
-      var updated = 0; // 本轮真正写回最新集数的条数
       // 并发上限 CHECK_CONCURRENCY 的小池：每条都串行等的话 16 条记录可能要十几秒，
       // 打开面板时的等待时间太明显。checked / base / totals 统一在全部任务结束后写回一次。
       var cursor = 0;
@@ -318,7 +330,6 @@
             // 基线 = 发现更新时这条记录的总集数
             if (base[entry.id] == null || entry.totalEpisodes < base[entry.id]) base[entry.id] = entry.totalEpisodes;
             totals[entry.id] = total;
-            updated++;
             return writeTotal(db, entry.id, total);
           }
         }).then(next, next);
@@ -327,8 +338,11 @@
       for (var i = 0; i < Math.min(CHECK_CONCURRENCY, cand.length); i++) workers.push(next());
       return Promise.all(workers).then(function () {
         lsSet(LS_CHECK, checked); lsSet(LS_BASE, base); lsSet(LS_TOTAL, totals); lsSet(LS_FAIL, failed);
-        // 有写回才通知 React 面板重查（没有变化时不必让它重跑一次查询）
-        if (updated) notifyHistoryUpdated();
+        // 只要本轮真的核对过记录就通知 React 面板重读：即使没有新集数，
+        // checked / failed 时间也变了，面板上的「最后检查：xx」需要跟着刷新。
+        // 不会形成循环：事件只让面板重读一次库，不直接触发刷新，且 tick 有 15s 节流、
+        // 每条记录的核对又有 OPEN_CHECK_INTERVAL 去重窗口。
+        if (cand.length) notifyHistoryUpdated();
       });
     });
   }
@@ -363,7 +377,7 @@
       if (b == null || m.total <= b || m.cur >= m.total) continue;
       var tag = document.createElement('span');
       tag.className = 'ltvx-upd';
-      tag.textContent = '更新 ' + (m.total - b) + ' 集';
+      tag.textContent = '更新至 ' + m.total + ' 集';
       m.span.parentNode.insertBefore(tag, m.span.nextSibling);
     }
   }
@@ -422,13 +436,15 @@
     var hasPercent = e.playbackPosition > 10 && e.duration > 0 && e.playbackPosition < e.duration * 0.95;
     var percent = hasPercent ? Math.round((e.playbackPosition / e.duration) * 100) : 0;
     var b = lsGet(LS_BASE, {})[e.id];
+    // 有更新时显示「更新至 <最新总集数> 集」（而不是新增了几集）：用户要看的是现在一共多少集
     var upd = (e.totalEpisodes > 0 && b != null && e.totalEpisodes > b && e.episodeIndex + 1 < e.totalEpisodes)
-      ? '<span class="ltvx-upd">更新 ' + (e.totalEpisodes - b) + ' 集</span>' : '';
-    // 顺序与首页自带的面板一致：集数 → 更新标记 → 进度时间 → 观看时间
+      ? '<span class="ltvx-upd">更新至 ' + e.totalEpisodes + ' 集</span>' : '';
+    // 顺序与首页自带的面板一致：集数 → 更新标记 → 进度时间 → 最后检查时间
+    // （最后观看时间对用户没意义，已去掉；排序仍按 timestamp）
     var meta = '';
     if (e.totalEpisodes > 0) meta += '<span>第 ' + (e.episodeIndex + 1) + '/' + e.totalEpisodes + ' 集</span>' + upd;
     if (hasPercent) meta += '<span>· ' + fmtClock(e.playbackPosition) + '</span>';
-    meta += '<span>· ' + fmtTime(e.timestamp) + '</span>';
+    meta += '<span>' + (meta ? '· ' : '') + checkLabel(e.id) + '</span>';
     return '<li data-id="' + esc(e.id) + '">' +
       '<a class="ltvx-item" href="' + esc(watchHref(e)) + '"><div class="ltvx-item-in">' + thumb +
         '<div class="ltvx-item-main"><div class="ltvx-item-title">' + esc(e.title) + '</div>' +

@@ -1,5 +1,39 @@
-import { describe, expect, it } from 'vitest';
-import { buildImageCandidates, buildImageUrl } from './utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildImageCandidates, buildImageUrl, formatRelativeTime } from './utils';
+
+// 固定「现在」，否则 60s / 1h / 24h / 7d 的阈值断言会被执行耗时影响
+const NOW = new Date(2026, 11, 29, 12, 0, 0).getTime();
+
+describe('formatRelativeTime', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('60 秒内显示「刚刚」', () => {
+    expect(formatRelativeTime(NOW - 59_000)).toBe('刚刚');
+    expect(formatRelativeTime(NOW)).toBe('刚刚');
+  });
+
+  it('不足 1 小时按分钟，数字与单位之间有一个空格（与 ltv-extra 的 fmtTime 一致）', () => {
+    expect(formatRelativeTime(NOW - 12 * 60_000)).toBe('12 分钟前');
+  });
+
+  it('不足 24 小时按小时', () => {
+    expect(formatRelativeTime(NOW - 3 * 3_600_000)).toBe('3 小时前');
+  });
+
+  it('不足 7 天按天', () => {
+    expect(formatRelativeTime(NOW - 2 * 86_400_000)).toBe('2 天前');
+  });
+
+  it('超过 7 天回落绝对时间 YYYY-MM-DD HH:mm', () => {
+    expect(formatRelativeTime(new Date(2026, 11, 1, 8, 5, 0).getTime())).toBe('2026-12-01 08:05');
+  });
+});
 
 describe('buildImageUrl', () => {
   it('proxy 模式走查询串形式（路径形式会被 EdgeOne 等网关归一化破坏）', () => {

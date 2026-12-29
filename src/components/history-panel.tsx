@@ -28,6 +28,40 @@ import { resolveSource, useAppStore } from '@/lib/store';
 /** 未搜索时列表默认展示的条数（DB 实存 MAX_HISTORY 条，其余靠搜索查阅） */
 const VISIBLE_LIMIT = 50;
 
+// 注入脚本（public/ltv-extra.js）核对最新集数时写的三个 localStorage 映射，键都是历史记录 id（sourceKey_vodId）
+const LS_CHECKED = 'ltvx-history-checked'; // {记录id: 最后一次核对成功的时间}
+const LS_FAILED = 'ltvx-history-failed'; // {记录id: 最后一次核对失败的时间}
+const LS_BASELINE = 'ltvx-history-baseline'; // {记录id: 发现更新时这条记录的总集数}
+
+/** 读取一个 localStorage 里的「记录 id → 数字」映射；读不到 / 结构不对一律返回空对象 */
+function readIdMap(key: string): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+/** 一条记录「最后一次检查」时间戳：成功核对与失败重试取较大值，都没有则为 0（尚未核对） */
+function lastCheckAt(id: string): number {
+  const checked = readIdMap(LS_CHECKED)[id];
+  const failed = readIdMap(LS_FAILED)[id];
+  const okTs = typeof checked === 'number' && Number.isFinite(checked) ? checked : 0;
+  const failTs = typeof failed === 'number' && Number.isFinite(failed) ? failed : 0;
+  return Math.max(okTs, failTs);
+}
+
+/** 发现新集数时的基线（这条记录更新前的总集数）；没有基线返回 null */
+function baselineOf(id: string): number | null {
+  const base = readIdMap(LS_BASELINE)[id];
+  return typeof base === 'number' && Number.isFinite(base) ? base : null;
+}
+
 export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
   // 列表不用 useLiveQuery：注入脚本（public/ltv-extra.js）核对最新集数后是用原生 IndexedDB 写
   // history.totalEpisodes 的，Dexie 收不到通知；而「把 revision 塞进 useLiveQuery 的 deps 去重建
@@ -190,6 +224,17 @@ function HistoryItem({ item, onChanged }: { item: HistoryEntry; onChanged: () =>
     item.playbackPosition > 10 && item.duration > 0 && item.playbackPosition < item.duration * 0.95;
   const percent = hasPercent ? Math.round((item.playbackPosition / item.duration) * 100) : 0;
 
+  // 「最后检查」时间与「更新至 N 集」都来自 ltv-extra 写的 localStorage：
+  // 面板每次重渲染（含收到 ltvx-history-updated 后重新读库）都会重新读一遍，所以核对完就自动更新。
+  const recordId = `${item.sourceKey}_${item.vodId}`;
+  const checkAt = lastCheckAt(recordId);
+  const checkLabel = checkAt > 0 ? formatRelativeTime(checkAt) : '尚未核对';
+  const baseTotal = baselineOf(recordId);
+  // 与 ltv-extra 的 rowHtml 判定保持一致：有基线、总集数变多、且还没看到最后一集
+  const hasUpdate =
+    baseTotal != null && item.totalEpisodes > baseTotal && item.episodeIndex + 1 < item.totalEpisodes;
+  const hasMetaBeforeCheck = item.totalEpisodes > 0 || hasUpdate || hasPercent;
+
   const href = buildWatchUrl({
     sourceKey: item.sourceKey,
     vodId: item.vodId,
@@ -261,8 +306,12 @@ function HistoryItem({ item, onChanged }: { item: HistoryEntry; onChanged: () =>
             <div className="text-sm font-medium text-content truncate">{item.title}</div>
             <div className="text-xs text-faint mt-0.5 flex items-center gap-1.5 flex-wrap">
               {item.totalEpisodes > 0 && <span>第 {item.episodeIndex + 1}/{item.totalEpisodes} 集</span>}
+              {hasUpdate && <span className="ltvx-upd">更新至 {item.totalEpisodes} 集</span>}
               {hasPercent && <span>· {formatTime(item.playbackPosition)}</span>}
-              <span>· {formatRelativeTime(item.timestamp)}</span>
+              {/* 最后观看时间对用户没有意义（排序仍按 timestamp），这里改成显示最后一次检查时间 */}
+              <span>
+                {hasMetaBeforeCheck && '· '}最后检查：{checkLabel}
+              </span>
             </div>
             {hasPercent && (
               <div className="mt-1.5 h-1 bg-hover rounded-full overflow-hidden">
